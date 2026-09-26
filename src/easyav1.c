@@ -193,6 +193,9 @@ struct easyav1_t {
             pthread_t decoder;      // The video decoder thread handle
             thread_command command; // The current command to give to the video decoder thread
 
+            easyav1_bool running;   // TRUE from thread creation until the thread has exited
+            easyav1_bool started;   // TRUE while the thread is created and not yet joined
+
         } decoder_thread;
 
     } video;
@@ -1093,7 +1096,7 @@ static void *video_decoder_thread(void *arg);
  *
  * @param easyav1 The easyav1 context to pause the video decoder for.
  */
-static void pause_video_decoder_thread(easyav1_t *easyav1);
+static easyav1_bool pause_video_decoder_thread(easyav1_t *easyav1);
 
 /**
  * @brief Resumes the video decoder thread.
@@ -1107,8 +1110,8 @@ static void resume_video_decoder_thread(easyav1_t *easyav1);
  *
  * This function blocks until the decoder thread is stopped (i.e. `video_decoder_thread` returns).
  *
- * @note This function expects the decoder thread to be paused before calling it.
- * Not doing so will result in undefined behavior.
+ * @note It is safe to call this function at any time, including after the thread has
+ * already exited on its own.
  *
  * @param easyav1 The easyav1 context to stop the video decoder for.
  */
@@ -1560,10 +1563,23 @@ static easyav1_status init_video_decoder_thread(easyav1_t *easyav1)
         return EASYAV1_STATUS_ERROR;
     }
 
+    // Mark the thread as running before creating it, so a concurrent
+    // pause/stop never sees "not running" while the thread is actually up.
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+    easyav1->video.decoder_thread.running = EASYAV1_TRUE;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
+
     if (pthread_create(&easyav1->video.decoder_thread.decoder, NULL, video_decoder_thread, easyav1)) {
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+        easyav1->video.decoder_thread.running = EASYAV1_FALSE;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
         LOG_AND_SET_ERROR(EASYAV1_STATUS_DECODER_ERROR, "Failed to create decoder thread.");
         return EASYAV1_STATUS_ERROR;
     }
+
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+    easyav1->video.decoder_thread.started = EASYAV1_TRUE;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
 
     return EASYAV1_STATUS_OK;
 }
@@ -2267,9 +2283,16 @@ static void callback_audio(easyav1_t *easyav1)
     easyav1->settings.callbacks.audio(frame, easyav1->settings.callbacks.userdata);
 }
 
-static void pause_video_decoder_thread(easyav1_t *easyav1)
+static easyav1_bool pause_video_decoder_thread(easyav1_t *easyav1)
 {
     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+
+    // If the decoder thread hasn't been started yet or has already exited,
+    // there is nothing to pause.
+    if (easyav1->video.decoder_thread.running == EASYAV1_FALSE) {
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
+        return EASYAV1_FALSE;
+    }
 
     easyav1->video.decoder_thread.command = THREAD_COMMAND_PAUSE;
 
@@ -2281,21 +2304,46 @@ static void pause_video_decoder_thread(easyav1_t *easyav1)
         pthread_cond_wait(&easyav1->video.decoder_thread.conditions.has_changed_status,
             &easyav1->video.decoder_thread.mutexes.status);
     }
+
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
+
+    return EASYAV1_TRUE;
 }
 
 static void resume_video_decoder_thread(easyav1_t *easyav1)
 {
-    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
     pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_changed_status);
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
 }
 
 static void stop_video_decoder_thread(easyav1_t *easyav1)
 {
-    easyav1->video.decoder_thread.command = THREAD_COMMAND_STOP;
+    // If the decoder thread was never started (e.g. no video track),
+    // there is nothing to stop.
+    if (easyav1->video.decoder_thread.started == EASYAV1_FALSE) {
+        return;
+    }
 
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+
+    // If the thread is still running, tell it to stop. If it has already
+    // exited, we only need to join it to clean it up.
+    if (easyav1->video.decoder_thread.running == EASYAV1_TRUE) {
+        easyav1->video.decoder_thread.command = THREAD_COMMAND_STOP;
+    }
+
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
+
+    // Wake the thread up so it gets a chance to observe the command.
+    // If the thread has already exited this is a harmless no-op.
     resume_video_decoder_thread(easyav1);
 
     pthread_join(easyav1->video.decoder_thread.decoder, NULL);
+
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+    easyav1->video.decoder_thread.started = EASYAV1_FALSE;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
 }
 
 static thread_command handle_video_decoder_thread_command(easyav1_t *easyav1)
@@ -2337,12 +2385,16 @@ static void *video_decoder_thread(void *arg)
             pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
 
             if (handle_video_decoder_thread_command(easyav1) == THREAD_COMMAND_STOP) {
-                return 0;
+                break;
             }
 
             pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
 
             packet = get_video_packet_to_decode(easyav1, &easyav1->packets.video_queue);
+        }
+
+        if (packet == NULL) {
+            break;
         }
 
         pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.decoder);
@@ -2364,11 +2416,7 @@ static void *video_decoder_thread(void *arg)
             pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_frames_to_display);
             pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
 
-            // Answer any pending command so the pause/stop handshake doesn't
-            // wait on a thread that is about to exit (seek, update_settings
-            // and destroy all pause the decoder thread first).
-            handle_video_decoder_thread_command(easyav1);
-            return 0;
+            break;
         }
 
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.decoder);
@@ -2387,6 +2435,16 @@ static void *video_decoder_thread(void *arg)
 
         pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_frames_to_display);
     }
+
+    // Exiting the thread: answer any pending command first, so a concurrent
+    // pause doesn't wait on us forever, then mark ourselves as exited so
+    // pause/stop know the thread is no longer around.
+    handle_video_decoder_thread_command(easyav1);
+
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+    easyav1->video.decoder_thread.running = EASYAV1_FALSE;
+    pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_changed_status);
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
 
     log(EASYAV1_LOG_LEVEL_INFO, "Video decoder thread exiting.");
 
@@ -3079,7 +3137,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
     easyav1_bool audio_is_active = easyav1->audio.active;
 
-    pause_video_decoder_thread(easyav1);
+    // Pause the decoder thread (if it exists) so the queues can be
+    // re-demuxed while it is stopped. Remember whether it was actually
+    // paused, as the matching resumes below must not run otherwise.
+    easyav1_bool paused_decoder = pause_video_decoder_thread(easyav1);
 
     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
 
@@ -3099,7 +3160,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
         if (nestegg_track_seek(easyav1->webm.context, track, ms_to_internal_timestmap(easyav1, corrected_timestamp))) {
             log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %u.", easyav1->position);
             set_status(easyav1, EASYAV1_STATUS_IO_ERROR);
-            resume_video_decoder_thread(easyav1);
+
+            if (paused_decoder == EASYAV1_TRUE) {
+                resume_video_decoder_thread(easyav1);
+            }
 
             if (easyav1->playback.active == EASYAV1_TRUE) {
                 pthread_mutex_unlock(&easyav1->playback.mutex);
@@ -3157,7 +3221,9 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
             easyav1_packet *packet = get_next_packet(easyav1);
 
             if (EASYAV1_STATUS_IS_ERROR(get_status(easyav1)) == EASYAV1_TRUE) {
-                resume_video_decoder_thread(easyav1);
+                if (paused_decoder == EASYAV1_TRUE) {
+                    resume_video_decoder_thread(easyav1);
+                }
 
                 if (easyav1->playback.active == EASYAV1_TRUE) {
                     pthread_mutex_unlock(&easyav1->playback.mutex);
@@ -3181,11 +3247,15 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                         // resume playing immediately after we get to the last keyframe before the requested timestamp
                         if (easyav1->settings.use_fast_seeking == EASYAV1_TRUE) {
                             easyav1->seek.mode = NOT_SEEKING;
-                            resume_video_decoder_thread(easyav1);
+                            if (paused_decoder == EASYAV1_TRUE) {
+                                resume_video_decoder_thread(easyav1);
+                            }
                             break;
                         } else if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP) {
                             easyav1->seek.mode = SEEKING_FOR_TIMESTAMP;
-                            resume_video_decoder_thread(easyav1);
+                            if (paused_decoder == EASYAV1_TRUE) {
+                                resume_video_decoder_thread(easyav1);
+                            }
                         }
                     } else if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
                         easyav1->seek.mode = SEEKING_FOUND_KEYFRAME;
@@ -3205,7 +3275,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                             "Unable to seek, no sequence header or keyframes found. Aborting.");
                         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
                         release_packet_from_queue(easyav1, packet);
-                        resume_video_decoder_thread(easyav1);
+
+                        if (paused_decoder == EASYAV1_TRUE) {
+                            resume_video_decoder_thread(easyav1);
+                        }
 
                         if (easyav1->playback.active == EASYAV1_TRUE) {
                             pthread_mutex_unlock(&easyav1->playback.mutex);
@@ -3236,7 +3309,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
             seeking_mode last_seek_mode = easyav1->seek.mode;
 
             if (decode_packet(easyav1, packet) == EASYAV1_STATUS_ERROR) {
-                if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP) {
+                if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP && paused_decoder == EASYAV1_TRUE) {
                     resume_video_decoder_thread(easyav1);
                 }
 
