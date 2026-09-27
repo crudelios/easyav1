@@ -2596,7 +2596,14 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
     unsigned int pcm_offset = prepare_audio_buffer_for_new_samples(easyav1, decoded_samples);
     
     while (decoded_samples > 0) {
-        for (unsigned int sample = 0; sample < decoded_samples; sample++) {
+        unsigned int copy_samples = decoded_samples;
+        unsigned int free_samples = AUDIO_BUFFER_SIZE - frame->samples;
+
+        if (copy_samples > free_samples) {
+            copy_samples = free_samples;
+        }
+
+        for (unsigned int sample = 0; sample < copy_samples; sample++) {
             for (unsigned int channel = 0; channel < easyav1->audio.channels; channel++) {
                 if (easyav1->settings.interlace_audio) {
                     buffer[(frame->samples + sample) * easyav1->audio.channels + channel] =
@@ -2609,7 +2616,7 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
 
         vorbis_synthesis_read(&easyav1->audio.vorbis.dsp, decoded_samples);
 
-        frame->samples += decoded_samples;
+        frame->samples += copy_samples;
         if (frame->samples > AUDIO_BUFFER_SIZE) {
             frame->samples = AUDIO_BUFFER_SIZE;
         }
