@@ -3187,10 +3187,6 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                 resume_video_decoder_thread(easyav1);
             }
 
-            if (easyav1->playback.active == EASYAV1_TRUE) {
-                pthread_mutex_unlock(&easyav1->playback.mutex);
-            }
-
             return EASYAV1_STATUS_ERROR;
         }
 
@@ -3247,10 +3243,6 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                     resume_video_decoder_thread(easyav1);
                 }
 
-                if (easyav1->playback.active == EASYAV1_TRUE) {
-                    pthread_mutex_unlock(&easyav1->playback.mutex);
-                }
-
                 return EASYAV1_STATUS_ERROR;
             }
 
@@ -3302,10 +3294,6 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                             resume_video_decoder_thread(easyav1);
                         }
 
-                        if (easyav1->playback.active == EASYAV1_TRUE) {
-                            pthread_mutex_unlock(&easyav1->playback.mutex);
-                        }
-
                         return EASYAV1_STATUS_ERROR;
                     }
 
@@ -3333,10 +3321,6 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
             if (decode_packet(easyav1, packet) == EASYAV1_STATUS_ERROR) {
                 if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP && paused_decoder == EASYAV1_TRUE) {
                     resume_video_decoder_thread(easyav1);
-                }
-
-                if (easyav1->playback.active == EASYAV1_TRUE) {
-                    pthread_mutex_unlock(&easyav1->playback.mutex);
                 }
 
                 log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode packet when seeking.");
