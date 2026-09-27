@@ -2940,13 +2940,19 @@ static void *easyav1_playback_thread(void *arg)
 
     pthread_mutex_lock(&easyav1->playback.mutex);
 
-    while (easyav1->playback.active == EASYAV1_TRUE && easyav1->playback.do_pause == EASYAV1_FALSE &&
-        do_decode_until(easyav1, easyav1->position + (current_timestamp - last_timestamp)) != EASYAV1_STATUS_ERROR) {
+    easyav1_status status;
+
+    while (easyav1->playback.active == EASYAV1_TRUE && easyav1->playback.do_pause == EASYAV1_FALSE) {
+
+        status = do_decode_until(easyav1, easyav1->position + (current_timestamp - last_timestamp));
+
+        if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
+            break;
+        }
 
         pthread_mutex_unlock(&easyav1->playback.mutex);
 
-        // Prevent busy waiting
-        if (current_timestamp == last_timestamp) {
+        if (status == EASYAV1_STATUS_FINISHED || current_timestamp == last_timestamp) {
             easyav1_sleep(1);
         }
 
@@ -3021,22 +3027,16 @@ easyav1_status easyav1_play(easyav1_t *easyav1)
     return EASYAV1_STATUS_OK;
 }
 
-void easyav1_stop(easyav1_t *easyav1)
+/**
+ * Stops the playback thread and waits for it to exit.
+ *
+ * May only be called while `playback.active` is `EASYAV1_TRUE` (i.e. the playback
+ * mutex is initialized and the thread has been started). It is safe to call it
+ * even if the thread has already exited on its own (e.g. after a decode error),
+ * in which case it simply joins the dead thread.
+ */
+static void stop_playback_thread(easyav1_t *easyav1)
 {
-    if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
-        return;
-    }
-
-    if (EASYAV1_STATUS_IS_ERROR(get_status(easyav1)) == EASYAV1_TRUE) {
-        return;
-    }
-
-    if (easyav1->playback.active == EASYAV1_FALSE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Playback is not active.");
-        return;
-    }
-
     pthread_mutex_lock(&easyav1->playback.mutex);
     easyav1->playback.do_pause = EASYAV1_TRUE;
     pthread_mutex_unlock(&easyav1->playback.mutex);
@@ -3050,6 +3050,21 @@ void easyav1_stop(easyav1_t *easyav1)
     easyav1->playback.seek.timestamp = 0;
 
     pthread_mutex_destroy(&easyav1->playback.mutex);
+}
+
+void easyav1_stop(easyav1_t *easyav1)
+{
+    if (!easyav1) {
+        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        return;
+    }
+
+    if (easyav1->playback.active == EASYAV1_FALSE) {
+        log(EASYAV1_LOG_LEVEL_INFO, "Playback is not active.");
+        return;
+    }
+
+    stop_playback_thread(easyav1);
 }
 
 
@@ -4168,6 +4183,10 @@ void easyav1_destroy(easyav1_t **handle)
     if (!easyav1) {
         log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return;
+    }
+
+    if (easyav1->playback.active == EASYAV1_TRUE) {
+        stop_playback_thread(easyav1);
     }
 
     destroy_video(easyav1);
