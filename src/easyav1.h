@@ -351,8 +351,15 @@ typedef enum {
  *
  * - `enable_audio`: Indicates whether audio decoding is enabled.
  *
- * - `skip_unprocessed_frames`: Indicates whether unprocessed frames should be skipped.
- *    If this is set to `EASYAV1_TRUE`, the decoder will skip frames that have not been processed by the video callback.
+ * - `skip_unprocessed_frames`: Controls how decoded video frames are delivered and how the decoder
+ *    catches up when it falls behind the requested timestamp.
+ *    If this is set to `EASYAV1_TRUE` (default), video frames are passed to the video callback in
+ *    batches after decoding, and if the decoder is more than 1 second behind the requested timestamp
+ *    and not at the same cue point, it will fast-seek to the requested timestamp instead of decoding
+ *    every frame in between.
+ *    If this is set to `EASYAV1_FALSE`, each decoded video frame is passed to the video callback
+ *    immediately, as soon as its packet is decoded, and the decoder will always decode every frame
+ *    up to the requested timestamp.
  *
  * - `interlace_audio`: Indicates whether audio should be interlaced.
  *    If this is set to `EASYAV1_TRUE`, the audio samples will be interleaved. If it is set to `EASYAV1_FALSE`,
@@ -648,7 +655,7 @@ easyav1_timestamp easyav1_get_current_timestamp(easyav1_t *easyav1);
  *
  * @return `EASYAV1_TRUE` if there is a video track, `EASYAV1_FALSE` otherwise.
  */
-easyav1_bool easyav1_has_video_track(const easyav1_t *easyav1);
+easyav1_bool easyav1_has_video_track(easyav1_t *easyav1);
 
 
 /**
@@ -658,7 +665,7 @@ easyav1_bool easyav1_has_video_track(const easyav1_t *easyav1);
  *
  * @return `EASYAV1_TRUE` if there is an audio track, `EASYAV1_FALSE` otherwise.
  */
-easyav1_bool easyav1_has_audio_track(const easyav1_t *easyav1);
+easyav1_bool easyav1_has_audio_track(easyav1_t *easyav1);
 
 
 /**
@@ -689,7 +696,7 @@ unsigned int easyav1_get_total_audio_tracks(const easyav1_t *easyav1);
  *
  * @return The width of the video track, `0` if there was an error or there is no video track.
  */
-unsigned int easyav1_get_video_width(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_width(easyav1_t *easyav1);
 
 
 /**
@@ -699,7 +706,7 @@ unsigned int easyav1_get_video_width(const easyav1_t *easyav1);
  *
  * @return The height of the video track, or `0` if there was an error or there is no video track.
  */
-unsigned int easyav1_get_video_height(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_height(easyav1_t *easyav1);
 
 
 /**
@@ -709,7 +716,7 @@ unsigned int easyav1_get_video_height(const easyav1_t *easyav1);
  *
  * @return The FPS of the video track, or `0` if there was an error or there is no video track.
  */
-unsigned int easyav1_get_video_fps(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_fps(easyav1_t *easyav1);
 
 
 /**
@@ -719,7 +726,7 @@ unsigned int easyav1_get_video_fps(const easyav1_t *easyav1);
  *
  * @return The number of audio channels, or `0` if there was an error or there is no audio track.
  */
-unsigned int easyav1_get_audio_channels(const easyav1_t *easyav1);
+unsigned int easyav1_get_audio_channels(easyav1_t *easyav1);
 
 
 /**
@@ -729,7 +736,7 @@ unsigned int easyav1_get_audio_channels(const easyav1_t *easyav1);
  *
  * @return The audio sample rate, or `0` if there was an error or there is no audio track.
  */
-unsigned int easyav1_get_audio_sample_rate(const easyav1_t *easyav1);
+unsigned int easyav1_get_audio_sample_rate(easyav1_t *easyav1);
 
 
 /**
@@ -786,7 +793,7 @@ uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1);
  *
  * @return `EASYAV1_TRUE` if the audio buffer is completely full, `EASYAV1_FALSE` otherwise.
  */
-easyav1_bool easyav1_is_audio_buffer_filled(const easyav1_t *easyav1);
+easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1);
 
 
 /**
@@ -822,7 +829,7 @@ const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1);
  *
  * @return The duration of the file, or `0` if there was an error.
  */
-easyav1_timestamp easyav1_get_duration(const easyav1_t *easyav1);
+easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1);
 
 
 /**
@@ -832,7 +839,7 @@ easyav1_timestamp easyav1_get_duration(const easyav1_t *easyav1);
  *
  * @return The settings of the easyav1 instance.
  */
-easyav1_settings easyav1_get_current_settings(const easyav1_t *easyav1);
+easyav1_settings easyav1_get_current_settings(easyav1_t *easyav1);
 
 
 /**

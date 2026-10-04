@@ -226,6 +226,8 @@ struct easyav1_t {
 
         easyav1_audio_frame frame;          // The current audio frame data and metadata
 
+        pthread_mutex_t mutex;   // The audio mutex - used to lock the vorbis context, the audio buffer and the audio frame state
+
     } audio;
 
 
@@ -367,6 +369,23 @@ static inline easyav1_timestamp ms_to_internal_timestmap(const easyav1_t *easyav
  */
 
  /**
+  * @brief Checks if the current log level allows logging for the specified level.
+  *
+  * @param easyav1 The easyav1 context.
+  * @param level The log level to check.
+  *
+  * @return EASYAV1_TRUE if the log level allows logging, otherwise EASYAV1_FALSE.
+  */
+static easyav1_bool log_level_allows(easyav1_t *easyav1, easyav1_log_level_t level)
+{
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_log_level_t log_level = easyav1->settings.log_level;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    return log_level >= level ? EASYAV1_TRUE : EASYAV1_FALSE;
+}
+
+ /**
  * Logs a message to the console with the given log level, line number, function name, and format string.
  * The log level is used to determine the severity of the message, and the format string is used to format the message.
  *
@@ -375,7 +394,7 @@ static inline easyav1_timestamp ms_to_internal_timestmap(const easyav1_t *easyav
  * @param ... The rest of the params are the same as `printf`.
  */
 #define log(level, ...) \
-if ((!easyav1 && DEFAULT_SETTINGS.log_level >= level) || (easyav1 && easyav1->settings.log_level >= level)) { \
+if ((!easyav1 && DEFAULT_SETTINGS.log_level >= level) || (easyav1 && log_level_allows(easyav1, level))) { \
     log_internal(level, __LINE__, __func__, __VA_ARGS__); \
 }
 
@@ -1241,6 +1260,35 @@ static easyav1_status get_status(easyav1_t *easyav1)
 }
 
 /**
+ * Gets the current seeking mode.
+ * 
+ * @param easyav1 The easyav1 context to get the seeking mode for.
+ * 
+ * @return The current seeking mode.
+ */
+static seeking_mode get_seek_mode(easyav1_t *easyav1)
+{
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    seeking_mode mode = easyav1->seek.mode;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    return mode;
+}
+
+/**
+ * Sets the current seeking mode.
+ * 
+ * @param easyav1 The easyav1 context to set the seeking mode for.
+ * @param mode The seeking mode to set.
+ */
+static void set_seek_mode(easyav1_t *easyav1, seeking_mode mode)
+{
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1->seek.mode = mode;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+}
+
+/**
  * @brief Decodes packets until the given timestamp is reached.
  *
  * @param easyav1 The easyav1 context to decode packets for.
@@ -1257,7 +1305,7 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
  *
  * @return The closest cue point to the given timestamp. If there are no cue points, `0` is returned.
  */
-static easyav1_timestamp get_closest_cue_point(const easyav1_t *easyav1, easyav1_timestamp timestamp);
+static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp);
 
 /**
  * @brief Seeks to the given timestamp in the WebM file.
@@ -1542,7 +1590,8 @@ static easyav1_status init_decoder_thread_mutexes(easyav1_t *easyav1)
     if (pthread_mutex_init(&easyav1->video.decoder_thread.mutexes.io, NULL) ||
         pthread_mutex_init(&easyav1->video.decoder_thread.mutexes.decoder, NULL) ||
         pthread_mutex_init(&easyav1->video.decoder_thread.mutexes.info, NULL) ||
-        pthread_mutex_init(&easyav1->video.decoder_thread.mutexes.status, NULL)) {
+        pthread_mutex_init(&easyav1->video.decoder_thread.mutexes.status, NULL) ||
+        pthread_mutex_init(&easyav1->audio.mutex, NULL)) {
         LOG_AND_SET_ERROR(EASYAV1_STATUS_DECODER_ERROR, "Failed to create decoder thread mutexes.");
         return EASYAV1_STATUS_ERROR;
     }
@@ -1588,10 +1637,13 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
 {
     unsigned max_samples = AUDIO_BUFFER_SIZE * easyav1->audio.channels;
 
+    pthread_mutex_lock(&easyav1->audio.mutex);
+
     easyav1->audio.buffer = malloc(max_samples * sizeof(float));
 
     if (!easyav1->audio.buffer) {
         log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate audio buffer.");
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
         return EASYAV1_STATUS_ERROR;
     }
@@ -1602,18 +1654,22 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
 
     if (easyav1->settings.interlace_audio) {
         easyav1->audio.frame.pcm.interlaced = easyav1->audio.buffer;
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         return EASYAV1_STATUS_OK;
     }
 
     easyav1->audio.frame.pcm.deinterlaced = malloc(easyav1->audio.channels * sizeof(float *));
     if (!easyav1->audio.frame.pcm.deinterlaced) {
         log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate deinterlaced audio buffer.");
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
         return EASYAV1_STATUS_ERROR;
     }
     for (unsigned int i = 0; i < easyav1->audio.channels; i++) {
         easyav1->audio.frame.pcm.deinterlaced[i] = easyav1->audio.buffer + i * AUDIO_BUFFER_SIZE;
     }
+
+    pthread_mutex_unlock(&easyav1->audio.mutex);
 
     return EASYAV1_STATUS_OK;
 }
@@ -2006,8 +2062,13 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
         return NULL;
     }
 
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1_bool audio_active = easyav1->audio.active;
+    easyav1_bool audio_track_matches = easyav1->audio.track == track ? EASYAV1_TRUE : EASYAV1_FALSE;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
     if (type == PACKET_TYPE_AUDIO &&
-        (easyav1->audio.active == EASYAV1_FALSE || easyav1->audio.track != track)) {
+        (audio_active == EASYAV1_FALSE || audio_track_matches == EASYAV1_FALSE)) {
         nestegg_free_packet(packet);
         return NULL;
     }
@@ -2046,7 +2107,9 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
         return NULL;
     }
 
-    easyav1_bool should_lock_thread = easyav1->seek.mode == NOT_SEEKING || easyav1->seek.mode == SEEKING_FOR_TIMESTAMP ?
+    seeking_mode mode = get_seek_mode(easyav1);
+
+    easyav1_bool should_lock_thread = mode == NOT_SEEKING || mode == SEEKING_FOR_TIMESTAMP ?
         EASYAV1_TRUE : EASYAV1_FALSE;
 
     if (type == PACKET_TYPE_VIDEO && should_lock_thread) {
@@ -2070,7 +2133,9 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
     new_packet->timestamp = packet_timestamp;
     new_packet->is_keyframe = has_keyframe == NESTEGG_PACKET_HAS_KEYFRAME_TRUE ? EASYAV1_TRUE : EASYAV1_FALSE;
     new_packet->type = type;
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     new_packet->is_seek_packet = easyav1->seek.mode != NOT_SEEKING && packet_timestamp <= easyav1->seek.timestamp;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
     if (type == PACKET_TYPE_VIDEO && should_lock_thread) {
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
@@ -2102,8 +2167,13 @@ static inline easyav1_bool must_fetch_one_packet(easyav1_t *easyav1)
  */
 static easyav1_bool must_fetch_video_packets(easyav1_t *easyav1)
 {
-    if (easyav1->video.active == EASYAV1_FALSE ||
-        (easyav1->seek.mode != NOT_SEEKING && easyav1->seek.mode != SEEKING_FOR_TIMESTAMP)) {
+    if (easyav1->video.active == EASYAV1_FALSE) {
+        return EASYAV1_FALSE;
+    }
+
+    seeking_mode mode = get_seek_mode(easyav1);
+
+    if (mode != NOT_SEEKING && mode != SEEKING_FOR_TIMESTAMP) {
         return EASYAV1_FALSE;
     }
 
@@ -2124,7 +2194,11 @@ static easyav1_bool must_fetch_video_packets(easyav1_t *easyav1)
 static easyav1_bool must_fetch_audio_packets(easyav1_t *easyav1)
 {
     // No audio or performing seek - skip
-    if (easyav1->audio.active == EASYAV1_FALSE) {
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1_bool audio_active = easyav1->audio.active;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    if (audio_active == EASYAV1_FALSE) {
         return EASYAV1_FALSE;
     }
 
@@ -2135,7 +2209,11 @@ static easyav1_bool must_fetch_audio_packets(easyav1_t *easyav1)
 
     easyav1_packet *audio_packet = retrieve_last_packet_from_queue(easyav1, &easyav1->packets.audio_queue);
 
-    return audio_packet == NULL || audio_packet->timestamp < easyav1->position ? EASYAV1_TRUE : EASYAV1_FALSE;
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_timestamp position = easyav1->position;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    return audio_packet == NULL || audio_packet->timestamp < position ? EASYAV1_TRUE : EASYAV1_FALSE;
 }
 
 static easyav1_status sync_packet_queues(easyav1_t *easyav1)
@@ -2255,7 +2333,12 @@ static void dequeue_all_video_frames(easyav1_t *easyav1)
 
 static void callback_video(easyav1_t *easyav1)
 {
-    if (!easyav1->settings.callbacks.video) {
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_video_callback video_callback = easyav1->settings.callbacks.video;
+    void *userdata = easyav1->settings.callbacks.userdata;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (!video_callback) {
         return;
     }
 
@@ -2265,12 +2348,17 @@ static void callback_video(easyav1_t *easyav1)
         return;
     }
 
-    easyav1->settings.callbacks.video(frame, easyav1->settings.callbacks.userdata);
+    video_callback(frame, userdata);
 }
 
 static void callback_audio(easyav1_t *easyav1)
 {
-    if (!easyav1->settings.callbacks.audio) {
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_audio_callback audio_callback = easyav1->settings.callbacks.audio;
+    void *userdata = easyav1->settings.callbacks.userdata;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (!audio_callback) {
         return;
     }
 
@@ -2280,7 +2368,7 @@ static void callback_audio(easyav1_t *easyav1)
         return;
     }
 
-    easyav1->settings.callbacks.audio(frame, easyav1->settings.callbacks.userdata);
+    audio_callback(frame, userdata);
 }
 
 static easyav1_bool pause_video_decoder_thread(easyav1_t *easyav1)
@@ -2464,7 +2552,7 @@ static easyav1_status seek_sequence_header(easyav1_t *easyav1, easyav1_packet *p
     }
 
     if (result == 0) {
-        easyav1->seek.mode = SEEKING_FOR_KEYFRAME;
+        set_seek_mode(easyav1, SEEKING_FOR_KEYFRAME);
     }
 
     return EASYAV1_STATUS_OK;
@@ -2563,21 +2651,25 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
         .bytes = size
     };
 
+    pthread_mutex_lock(&easyav1->audio.mutex);
+
     if (easyav1->audio.has_samples_in_buffer == EASYAV1_FALSE) {
         easyav1->audio.frame.samples = 0;
         easyav1->audio.frame.timestamp = packet->timestamp;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         if (vorbis_synthesis_trackonly(&easyav1->audio.vorbis.block, &audio_packet) ||
             vorbis_synthesis_blockin(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.block)) {
             log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
+            pthread_mutex_unlock(&easyav1->audio.mutex);
             return EASYAV1_STATUS_ERROR;
         }
 
         int decoded_samples = vorbis_synthesis_pcmout(&easyav1->audio.vorbis.dsp, 0);
         vorbis_synthesis_read(&easyav1->audio.vorbis.dsp, decoded_samples);
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         return EASYAV1_STATUS_OK;
     }
 
@@ -2585,12 +2677,17 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
         vorbis_synthesis_blockin(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.block)) {
         log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         return EASYAV1_STATUS_ERROR;
     }
 
     float **pcm;
     easyav1_audio_frame *frame = &easyav1->audio.frame;
     float *buffer = easyav1->audio.buffer;
+
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_bool interlace_audio = easyav1->settings.interlace_audio;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
     int decoded_samples = vorbis_synthesis_pcmout(&easyav1->audio.vorbis.dsp, &pcm);
     unsigned int pcm_offset = prepare_audio_buffer_for_new_samples(easyav1, decoded_samples);
@@ -2605,7 +2702,7 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
 
         for (unsigned int sample = 0; sample < copy_samples; sample++) {
             for (unsigned int channel = 0; channel < easyav1->audio.channels; channel++) {
-                if (easyav1->settings.interlace_audio) {
+                if (interlace_audio) {
                     buffer[(frame->samples + sample) * easyav1->audio.channels + channel] =
                         pcm[channel][sample + pcm_offset];
                 } else {
@@ -2629,6 +2726,8 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
         easyav1->audio.has_samples_in_buffer = EASYAV1_TRUE;
     }
 
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
     return EASYAV1_STATUS_OK;
 }
 
@@ -2649,7 +2748,11 @@ static unsigned int prepare_audio_buffer_for_new_samples(easyav1_t *easyav1, int
 
     log(EASYAV1_LOG_LEVEL_INFO, "Audio buffer full, moving %u samples to fit new samples.", samples_to_move);
 
-    if (easyav1->settings.interlace_audio) {
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_bool interlace_audio = easyav1->settings.interlace_audio;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (interlace_audio) {
         memmove(easyav1->audio.buffer, easyav1->audio.buffer + samples_to_move * easyav1->audio.channels,
             (AUDIO_BUFFER_SIZE - samples_to_move) * easyav1->audio.channels * sizeof(float));
     } else {
@@ -2699,8 +2802,10 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
         return send_packet_data_to_decoder(easyav1, packet, decode_audio);
     }
 
+    seeking_mode mode = get_seek_mode(easyav1);
+
     // Decoding video: use multithreaded decoder
-    if (easyav1->seek.mode == NOT_SEEKING || easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
+    if (mode == NOT_SEEKING || mode == SEEKING_FOR_TIMESTAMP) {
 
         pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
 
@@ -2728,7 +2833,11 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
             return EASYAV1_STATUS_ERROR;
         }
 
-        if (easyav1->settings.skip_unprocessed_frames == EASYAV1_FALSE) {
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+        easyav1_bool skip_unprocessed_frames = easyav1->settings.skip_unprocessed_frames;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+        if (skip_unprocessed_frames == EASYAV1_FALSE) {
             callback_video(easyav1);
         }
 
@@ -2736,7 +2845,7 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
     }
 
     // Seeking, do not decode video frames
-    if (easyav1->seek.mode == SEEKING_FOR_SQHDR) {
+    if (mode == SEEKING_FOR_SQHDR) {
         easyav1_status status = send_packet_data_to_decoder(easyav1, packet, seek_sequence_header);
 
         if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
@@ -2744,8 +2853,10 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
         }
     }
 
-    if (easyav1->seek.mode == SEEKING_FOR_KEYFRAME && packet->is_keyframe == EASYAV1_TRUE) {
-        easyav1->seek.mode = SEEKING_FOUND_KEYFRAME;
+    // We need to get the fresh seek mode when encountering a keyframe because it may have
+    // changed due to seeking for keyframe.
+    if (packet->is_keyframe == EASYAV1_TRUE && get_seek_mode(easyav1) == SEEKING_FOR_KEYFRAME) {
+        set_seek_mode(easyav1, SEEKING_FOUND_KEYFRAME);
     }
 
     return EASYAV1_STATUS_OK;
@@ -2762,9 +2873,9 @@ easyav1_status easyav1_decode_next(easyav1_t *easyav1)
         return EASYAV1_STATUS_ERROR;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
-        return EASYAV1_STATUS_OK;
+        return EASYAV1_STATUS_ERROR;
     }
 
     if (easyav1->playback.active == EASYAV1_TRUE) {
@@ -2819,29 +2930,38 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
         return EASYAV1_STATUS_FINISHED;
     }
 
-    if (timestamp <= easyav1->position) {
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_timestamp position = easyav1->position;
+    easyav1_bool skip_unprocessed_frames = easyav1->settings.skip_unprocessed_frames;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (timestamp <= position) {
         return EASYAV1_STATUS_OK;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
-        return EASYAV1_STATUS_OK;
+        return EASYAV1_STATUS_ERROR;
     }
 
     // Skip to timestamp if too far behind and at different cue points
-    if (easyav1->settings.skip_unprocessed_frames == EASYAV1_TRUE &&
-        timestamp - easyav1->position > DECODE_UNTIL_SKIP_MS &&
-        get_closest_cue_point(easyav1, easyav1->position) < get_closest_cue_point(easyav1, timestamp)) {
+    if (skip_unprocessed_frames == EASYAV1_TRUE &&
+        timestamp - position > DECODE_UNTIL_SKIP_MS &&
+        get_closest_cue_point(easyav1, position) < get_closest_cue_point(easyav1, timestamp)) {
         log(EASYAV1_LOG_LEVEL_INFO, "Decoder too far behind at %llu, skipping to requested timestamp %llu.",
-            easyav1->position, timestamp);
+            position, timestamp);
 
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
         easyav1_bool use_fast_seeking = easyav1->settings.use_fast_seeking;
         easyav1->settings.use_fast_seeking = EASYAV1_TRUE;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         // Use fast seeking to prevent constantly seeking to the next seek point
         easyav1_status status = do_seek_to_timestamp(easyav1, timestamp);
 
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
         easyav1->settings.use_fast_seeking = use_fast_seeking;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
             return EASYAV1_STATUS_ERROR;
@@ -2862,7 +2982,11 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
             return EASYAV1_STATUS_ERROR;
         }
 
-        if (easyav1->playback.do_pause == EASYAV1_TRUE || easyav1->playback.seek.requested == EASYAV1_TRUE) {
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+        easyav1_bool seek_requested = easyav1->playback.seek.requested;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+        if (easyav1->playback.do_pause == EASYAV1_TRUE || seek_requested == EASYAV1_TRUE) {
             return status;
         }
 
@@ -2878,7 +3002,6 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         status = decode_packet(easyav1, packet);
-
 
         if (packet_type == PACKET_TYPE_VIDEO) {
             pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
@@ -2924,7 +3047,17 @@ easyav1_status easyav1_decode_until(easyav1_t *easyav1, easyav1_timestamp timest
 
 easyav1_status easyav1_decode_for(easyav1_t *easyav1, easyav1_timestamp time)
 {
-    return easyav1_decode_until(easyav1, easyav1->position + time);
+    if (!easyav1) {
+        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        return EASYAV1_STATUS_ERROR;
+    }
+
+    if (easyav1->playback.active == EASYAV1_TRUE) {
+        log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
+        return EASYAV1_STATUS_OK;
+    }
+
+    return do_decode_until(easyav1, easyav1->position + time);
 }
 
 
@@ -2951,7 +3084,11 @@ static void *easyav1_playback_thread(void *arg)
 
     while (easyav1->playback.active == EASYAV1_TRUE && easyav1->playback.do_pause == EASYAV1_FALSE) {
 
-        status = do_decode_until(easyav1, easyav1->position + (current_timestamp - last_timestamp));
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+        easyav1_timestamp position = easyav1->position;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+        status = do_decode_until(easyav1, position + (current_timestamp - last_timestamp));
 
         if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
             break;
@@ -3053,8 +3190,10 @@ static void stop_playback_thread(easyav1_t *easyav1)
     easyav1->playback.active = EASYAV1_FALSE;
     easyav1->playback.do_pause = EASYAV1_FALSE;
 
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     easyav1->playback.seek.requested = EASYAV1_FALSE;
     easyav1->playback.seek.timestamp = 0;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
     pthread_mutex_destroy(&easyav1->playback.mutex);
 }
@@ -3079,7 +3218,7 @@ void easyav1_stop(easyav1_t *easyav1)
  * Seeking functions
  */
 
-static easyav1_timestamp get_closest_cue_point(const easyav1_t *easyav1, easyav1_timestamp timestamp)
+static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp)
 {
     if (!nestegg_has_cues(easyav1->webm.context)) {
         return 0;
@@ -3138,7 +3277,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
         }
     }
 
-    easyav1_timestamp original_timestamp = easyav1->position;
+    easyav1_timestamp original_timestamp = position;
     easyav1_timestamp corrected_timestamp = get_closest_cue_point(easyav1, timestamp);
 
     unsigned int track = 0;
@@ -3157,7 +3296,9 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
      */
     easyav1_timestamp last_keyframe_timestamp = 0;
 
+    pthread_mutex_lock(&easyav1->audio.mutex);
     easyav1_bool audio_is_active = easyav1->audio.active;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
 
     // Pause the decoder thread (if it exists) so the queues can be
     // re-demuxed while it is stopped. Remember whether it was actually
@@ -3180,12 +3321,16 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         if (nestegg_track_seek(easyav1->webm.context, track, ms_to_internal_timestmap(easyav1, corrected_timestamp))) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %u.", easyav1->position);
+            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %llu.", corrected_timestamp);
             set_status(easyav1, EASYAV1_STATUS_IO_ERROR);
 
             if (paused_decoder == EASYAV1_TRUE) {
                 resume_video_decoder_thread(easyav1);
             }
+
+            pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+            easyav1->seek.mode = NOT_SEEKING;
+            pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
             return EASYAV1_STATUS_ERROR;
         }
@@ -3202,7 +3347,9 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
         easyav1->seek.timestamp = timestamp;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         if (easyav1->video.active == EASYAV1_TRUE) {
 
@@ -3213,16 +3360,18 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
             pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
 
             dav1d_flush(easyav1->video.context);
-            easyav1->seek.mode = SEEKING_FOR_SQHDR;
+            set_seek_mode(easyav1, SEEKING_FOR_SQHDR);
         }
 
         if (audio_is_active) {
-            if (easyav1->seek.mode == STARTING_SEEKING) {
-                easyav1->seek.mode = SEEKING_FOR_TIMESTAMP;
+            if (get_seek_mode(easyav1) == STARTING_SEEKING) {
+                set_seek_mode(easyav1, SEEKING_FOR_TIMESTAMP);
 
                 // No need for a second pass for audio only
                 pass = 1;
             }
+
+            pthread_mutex_lock(&easyav1->audio.mutex);
 
             // No need to decode audio at all on first pass
             if (pass == 0) {
@@ -3233,6 +3382,8 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                 vorbis_synthesis_restart(&easyav1->audio.vorbis.dsp);
                 easyav1->audio.has_samples_in_buffer = EASYAV1_FALSE;
             }
+
+            pthread_mutex_unlock(&easyav1->audio.mutex);
         }
 
         while (1) {
@@ -3242,6 +3393,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                 if (paused_decoder == EASYAV1_TRUE) {
                     resume_video_decoder_thread(easyav1);
                 }
+
+                pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+                easyav1->seek.mode = NOT_SEEKING;
+                pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
                 return EASYAV1_STATUS_ERROR;
             }
@@ -3259,25 +3414,33 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
                         // If fast seeking is enabled, we don't decode until we find the correct timestamp, rather we
                         // resume playing immediately after we get to the last keyframe before the requested timestamp
-                        if (easyav1->settings.use_fast_seeking == EASYAV1_TRUE) {
-                            easyav1->seek.mode = NOT_SEEKING;
+                        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+                        easyav1_bool use_fast_seeking = easyav1->settings.use_fast_seeking;
+                        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+                        if (use_fast_seeking == EASYAV1_TRUE) {
+                            set_seek_mode(easyav1, NOT_SEEKING);
                             if (paused_decoder == EASYAV1_TRUE) {
                                 resume_video_decoder_thread(easyav1);
                             }
                             break;
-                        } else if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP) {
-                            easyav1->seek.mode = SEEKING_FOR_TIMESTAMP;
+                        } else if (get_seek_mode(easyav1) != SEEKING_FOR_TIMESTAMP) {
+                            set_seek_mode(easyav1, SEEKING_FOR_TIMESTAMP);
                             if (paused_decoder == EASYAV1_TRUE) {
                                 resume_video_decoder_thread(easyav1);
                             }
                         }
-                    } else if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
-                        easyav1->seek.mode = SEEKING_FOUND_KEYFRAME;
+                    } else if (get_seek_mode(easyav1) == SEEKING_FOR_TIMESTAMP) {
+                        set_seek_mode(easyav1, SEEKING_FOUND_KEYFRAME);
                     }
                 }
             }
 
-            if (easyav1->position >= timestamp || get_status(easyav1) == EASYAV1_STATUS_FINISHED) {
+            pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+            easyav1_bool past_target = easyav1->position >= timestamp;
+            pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+            if (past_target || get_status(easyav1) == EASYAV1_STATUS_FINISHED) {
 
                 // If we couldn't find a keyframe on the first pass, we need to seek again,
                 // starting on the previous cue point
@@ -3294,6 +3457,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                             resume_video_decoder_thread(easyav1);
                         }
 
+                        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+                        easyav1->seek.mode = NOT_SEEKING;
+                        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
                         return EASYAV1_STATUS_ERROR;
                     }
 
@@ -3302,58 +3469,62 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                     pass = -1;
                 }
 
-                if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
-                    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
-                }
-
+                pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
                 easyav1->position = timestamp;
+                pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-                if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
-                    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
-                }
-
-                easyav1->seek.mode = STARTING_SEEKING;
+                set_seek_mode(easyav1, STARTING_SEEKING);
                 break;
             }
 
-            seeking_mode last_seek_mode = easyav1->seek.mode;
+            seeking_mode last_seek_mode = get_seek_mode(easyav1);
 
             if (decode_packet(easyav1, packet) == EASYAV1_STATUS_ERROR) {
-                if (easyav1->seek.mode != SEEKING_FOR_TIMESTAMP && paused_decoder == EASYAV1_TRUE) {
+                if (get_seek_mode(easyav1) != SEEKING_FOR_TIMESTAMP && paused_decoder == EASYAV1_TRUE) {
                     resume_video_decoder_thread(easyav1);
                 }
 
                 log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode packet when seeking.");
+
+                pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+                easyav1->seek.mode = NOT_SEEKING;
+                pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
                 return EASYAV1_STATUS_ERROR;
             }
 
-            if (pass == 0 && easyav1->seek.mode == SEEKING_FOUND_KEYFRAME) {
+            if (pass == 0 && get_seek_mode(easyav1) == SEEKING_FOUND_KEYFRAME) {
                 last_keyframe_timestamp = packet->timestamp;
-                easyav1->seek.mode = SEEKING_FOR_KEYFRAME;
+                set_seek_mode(easyav1, SEEKING_FOR_KEYFRAME);
             }
 
             // If we found a sequence header, we may need to decode the video frame from this packet.
             // To do that, we need to keep the packet so it's fetched again and properly decoded.
-            if (pass == 0 || (pass == 1 && (last_seek_mode != SEEKING_FOR_SQHDR ||
-                last_seek_mode == easyav1->seek.mode || packet->timestamp < last_keyframe_timestamp))) {
+            seeking_mode current_seek_mode = get_seek_mode(easyav1);
 
-                if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
+            if (pass == 0 || (pass == 1 && (last_seek_mode != SEEKING_FOR_SQHDR ||
+                current_seek_mode == last_seek_mode || packet->timestamp < last_keyframe_timestamp))) {
+
+                if (current_seek_mode == SEEKING_FOR_TIMESTAMP) {
                     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
                 }
 
                 release_packet_from_queue(easyav1, packet);
 
-                if (easyav1->seek.mode == SEEKING_FOR_TIMESTAMP) {
+                if (current_seek_mode == SEEKING_FOR_TIMESTAMP) {
                     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
                 }
             }
         }
     }
 
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     easyav1->seek.timestamp = 0;
     easyav1->seek.mode = NOT_SEEKING;
+    easyav1_timestamp final_position = easyav1->position;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Seeked to timestamp %llu from timestamp %llu.", easyav1->position,
+    log(EASYAV1_LOG_LEVEL_INFO, "Seeked to timestamp %llu from timestamp %llu.", final_position,
         original_timestamp);
 
     return EASYAV1_STATUS_OK;
@@ -3376,7 +3547,7 @@ easyav1_status easyav1_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp t
         return EASYAV1_STATUS_ERROR;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         log(EASYAV1_LOG_LEVEL_INFO, "Trying to seek while already seeking.");
         return EASYAV1_STATUS_OK;
     }
@@ -3433,7 +3604,7 @@ easyav1_bool easyav1_has_video_frame(easyav1_t *easyav1)
         return EASYAV1_FALSE;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         return EASYAV1_FALSE;
     }
 
@@ -3683,7 +3854,7 @@ const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1)
         return NULL;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         return NULL;
     }
 
@@ -3730,7 +3901,7 @@ const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1)
 
     frame->stride[0] = pic->stride[0];
     frame->stride[1] = pic->stride[1];
-    frame->stride[2] = pic->stride[1];
+    frame->stride[2] = pic->stride[1]; // dav1d's U/V planes always share the same stride
 
     frame->properties.width = (unsigned int) pic->p.w;
     frame->properties.height = (unsigned int) pic->p.h;
@@ -3756,19 +3927,23 @@ uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1)
     return result;
 }
 
-easyav1_bool easyav1_is_audio_buffer_filled(const easyav1_t *easyav1)
+easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1)
 {
     if (!easyav1) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
         return EASYAV1_FALSE;
     }
 
-    return easyav1->audio.has_samples_in_buffer && easyav1->audio.frame.samples == AUDIO_BUFFER_SIZE ?
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1_bool filled = easyav1->audio.has_samples_in_buffer && easyav1->audio.frame.samples == AUDIO_BUFFER_SIZE ?
         EASYAV1_TRUE : EASYAV1_FALSE;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    return filled;
 }
 
 const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1)
@@ -3778,7 +3953,14 @@ const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1)
         return NULL;
     }
 
-    if (easyav1->seek.mode != NOT_SEEKING || !easyav1->audio.has_samples_in_buffer) {
+    if (get_seek_mode(easyav1) != NOT_SEEKING) {
+        return NULL;
+    }
+
+    pthread_mutex_lock(&easyav1->audio.mutex);
+
+    if (!easyav1->audio.has_samples_in_buffer) {
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         return NULL;
     }
 
@@ -3787,12 +3969,19 @@ const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1)
     easyav1_audio_frame *frame = &easyav1->audio.frame;
 
     if (frame->samples == 0) {
+        pthread_mutex_unlock(&easyav1->audio.mutex);
         return NULL;
     }
 
     frame->bytes = frame->samples * sizeof(float);
 
-    if (easyav1->settings.interlace_audio) {
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+    easyav1_bool interlace_audio = easyav1->settings.interlace_audio;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (interlace_audio) {
         frame->bytes *= easyav1->audio.channels;
     }
 
@@ -3841,7 +4030,7 @@ easyav1_timestamp easyav1_get_current_timestamp(easyav1_t *easyav1)
     return timestamp;
 }
 
-easyav1_bool easyav1_has_video_track(const easyav1_t *easyav1)
+easyav1_bool easyav1_has_video_track(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -3851,17 +4040,21 @@ easyav1_bool easyav1_has_video_track(const easyav1_t *easyav1)
     return easyav1->video.active;
 }
 
-easyav1_bool easyav1_has_audio_track(const easyav1_t *easyav1)
+easyav1_bool easyav1_has_audio_track(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
-    return easyav1->audio.active;
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1_bool active = easyav1->audio.active;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    return active;
 }
 
-unsigned int easyav1_get_video_width(const easyav1_t *easyav1)
+unsigned int easyav1_get_video_width(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -3871,7 +4064,7 @@ unsigned int easyav1_get_video_width(const easyav1_t *easyav1)
     return easyav1->video.active == EASYAV1_TRUE ? easyav1->video.width : 0;
 }
 
-unsigned int easyav1_get_video_height(const easyav1_t *easyav1)
+unsigned int easyav1_get_video_height(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -3881,7 +4074,7 @@ unsigned int easyav1_get_video_height(const easyav1_t *easyav1)
     return easyav1->video.active == EASYAV1_TRUE ? easyav1->video.height : 0;
 }
 
-unsigned int easyav1_get_video_fps(const easyav1_t *easyav1)
+unsigned int easyav1_get_video_fps(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -3891,27 +4084,35 @@ unsigned int easyav1_get_video_fps(const easyav1_t *easyav1)
     return easyav1->video.active == EASYAV1_TRUE ? easyav1->video.fps : 0;
 }
 
-unsigned int easyav1_get_audio_channels(const easyav1_t *easyav1)
+unsigned int easyav1_get_audio_channels(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
-    return easyav1->audio.active == EASYAV1_TRUE ? easyav1->audio.channels : 0;
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    unsigned int channels = easyav1->audio.active == EASYAV1_TRUE ? easyav1->audio.channels : 0;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    return channels;
 }
 
-unsigned int easyav1_get_audio_sample_rate(const easyav1_t *easyav1)
+unsigned int easyav1_get_audio_sample_rate(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
-    return easyav1->audio.active == EASYAV1_TRUE ? easyav1->audio.sample_rate : 0;
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1_timestamp sample_rate = easyav1->audio.active == EASYAV1_TRUE ? easyav1->audio.sample_rate : 0;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
+    return sample_rate;
 }
 
-easyav1_timestamp easyav1_get_duration(const easyav1_t *easyav1)
+easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -3952,7 +4153,7 @@ easyav1_bool easyav1_is_finished(easyav1_t *easyav1)
  * Settings functions
  */
 
-easyav1_settings easyav1_get_current_settings(const easyav1_t *easyav1)
+easyav1_settings easyav1_get_current_settings(easyav1_t *easyav1)
 {
     if (!easyav1) {
         log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
@@ -4035,8 +4236,10 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
         return EASYAV1_STATUS_ERROR;
     }
 
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     easyav1_settings old_settings = easyav1->settings;
     easyav1->settings = *settings;
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
     easyav1_bool must_seek = EASYAV1_FALSE;
 
@@ -4048,8 +4251,11 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
 
         if (old_settings.enable_audio == EASYAV1_TRUE) {
             destroy_audio(easyav1);
+
+            pthread_mutex_lock(&easyav1->audio.mutex);
             easyav1->audio.active = EASYAV1_FALSE;
             easyav1->audio.has_samples_in_buffer = EASYAV1_FALSE;
+            pthread_mutex_unlock(&easyav1->audio.mutex);
         }
 
         if (settings->enable_audio == EASYAV1_TRUE && settings->audio_track != old_settings.audio_track) {
@@ -4058,6 +4264,8 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
 
     } else if (settings->enable_audio == EASYAV1_TRUE && settings->interlace_audio != old_settings.interlace_audio) {
 
+        pthread_mutex_lock(&easyav1->audio.mutex);
+
         if (old_settings.interlace_audio == EASYAV1_TRUE) {
             free(easyav1->audio.frame.pcm.deinterlaced);
             easyav1->audio.frame.pcm.deinterlaced = NULL;
@@ -4065,6 +4273,9 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
 
         free(easyav1->audio.buffer);
         easyav1->audio.buffer = NULL;
+
+        pthread_mutex_unlock(&easyav1->audio.mutex);
+
         status = prepare_audio_buffer(easyav1);
 
         must_seek = EASYAV1_TRUE;
@@ -4079,7 +4290,7 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
             return EASYAV1_STATUS_ERROR;
         }
 
-        easyav1->packets.audio_offset = easyav1->settings.audio_offset_time +
+        easyav1->packets.audio_offset = settings->audio_offset_time +
             internal_timestamp_to_ms(easyav1, params.codec_delay);
 
         must_seek = EASYAV1_TRUE;
@@ -4105,17 +4316,22 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
     }
 
     if (must_seek == EASYAV1_TRUE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Settings changed, seeking to timestamp %llu.", easyav1->position);
-
-        // Force slow seeking to keep the video at the current position
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+        easyav1_timestamp position = easyav1->position;
         easyav1_bool use_fast_seeking = easyav1->settings.use_fast_seeking;
         easyav1->settings.use_fast_seeking = EASYAV1_FALSE;
 
         // Change the timestamp to force seeking
-        easyav1->position++;
-        status = easyav1_seek_to_timestamp(easyav1, easyav1->position - 1);
+        easyav1->position = position + 1;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
+        log(EASYAV1_LOG_LEVEL_INFO, "Settings changed, seeking to timestamp %llu.", position);
+
+        status = easyav1_seek_to_timestamp(easyav1, position);
+
+        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
         easyav1->settings.use_fast_seeking = use_fast_seeking;
+        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
     }
 
     return status;
@@ -4146,6 +4362,8 @@ static void destroy_video(easyav1_t *easyav1)
 
 static void destroy_audio(easyav1_t *easyav1)
 {
+    pthread_mutex_lock(&easyav1->audio.mutex);
+
     vorbis_block_clear(&easyav1->audio.vorbis.block);
     vorbis_dsp_clear(&easyav1->audio.vorbis.dsp);
     vorbis_info_clear(&easyav1->audio.vorbis.info);
@@ -4158,6 +4376,8 @@ static void destroy_audio(easyav1_t *easyav1)
         free(easyav1->audio.frame.pcm.deinterlaced);
         easyav1->audio.frame.pcm.deinterlaced = NULL;
     }
+
+    pthread_mutex_unlock(&easyav1->audio.mutex);
 }
 
 void easyav1_destroy(easyav1_t **handle)
@@ -4190,13 +4410,6 @@ void easyav1_destroy(easyav1_t **handle)
         nestegg_destroy(easyav1->webm.context);
     }
 
-    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.io);
-    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.decoder);
-    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.info);
-    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.status);
-    pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_packets);
-    pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_frames_to_display);
-
     if (easyav1->stream.data) {
         switch (easyav1->stream.type) {
             case STREAM_TYPE_FILE:
@@ -4210,6 +4423,14 @@ void easyav1_destroy(easyav1_t **handle)
                 break;
         }
     }
+
+    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.io);
+    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.decoder);
+    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.info);
+    pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.status);
+    pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_packets);
+    pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_frames_to_display);
+    pthread_mutex_destroy(&easyav1->audio.mutex);
 
     free(easyav1);
     *handle = NULL;
