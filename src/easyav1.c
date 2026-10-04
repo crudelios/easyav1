@@ -31,6 +31,12 @@ typedef void pthread_attr_t;
 typedef SRWLOCK pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
 
+typedef struct {
+    volatile LONG state;
+} pthread_once_t;
+
+#define PTHREAD_ONCE_INIT { 0 }
+
 #else
 #include <pthread.h>
 #endif
@@ -358,7 +364,7 @@ static inline easyav1_timestamp internal_timestamp_to_ms(const easyav1_t *easyav
   *
   * @return The timestamp in the internal format.
   */
-static inline easyav1_timestamp ms_to_internal_timestmap(const easyav1_t *easyav1, easyav1_timestamp ms)
+static inline easyav1_timestamp ms_to_internal_timestamp(const easyav1_t *easyav1, easyav1_timestamp ms)
 {
     return ms * easyav1->time_scale;
 }
@@ -393,7 +399,7 @@ static easyav1_bool log_level_allows(easyav1_t *easyav1, easyav1_log_level_t lev
  *
  * @param ... The rest of the params are the same as `printf`.
  */
-#define log(level, ...) \
+#define easyav1_log(level, ...) \
 if ((!easyav1 && DEFAULT_SETTINGS.log_level >= level) || (easyav1 && log_level_allows(easyav1, level))) { \
     log_internal(level, __LINE__, __func__, __VA_ARGS__); \
 }
@@ -480,7 +486,7 @@ static void log_from_dav1d(void *userdata, const char *format, va_list args)
  * @param ... The rest of the params are the same as printf.
  */
 #define LOG_AND_SET_ERROR(error_type, message, ...) \
-    log(EASYAV1_LOG_LEVEL_ERROR, message, ##__VA_ARGS__); \
+    easyav1_log(EASYAV1_LOG_LEVEL_ERROR, message, ##__VA_ARGS__); \
     if (easyav1) { \
         easyav1->status = error_type; \
     } \
@@ -659,6 +665,29 @@ static inline int pthread_cond_signal(pthread_cond_t *const cond)
     return 0;
 }
 
+/**
+ * @brief Runs the given function exactly once, even when called concurrently from multiple threads.
+ *
+ * @param once The once variable.
+ * @param func The function to run.
+ *
+ * @return Always `0`.
+ */
+static inline int pthread_once(pthread_once_t *const once, void (*const func)(void))
+{
+    if (InterlockedCompareExchange(&once->state, 1, 0) == 0) {
+        func();
+        InterlockedExchange(&once->state, 2);
+        return 0;
+    }
+
+    while (once->state != 2) {
+        Sleep(0);
+    }
+
+    return 0;
+}
+
 #endif // _WIN32
 
 
@@ -703,22 +732,33 @@ static inline void easyav1_sleep(unsigned int ms)
  * 
  * @return The number of milliseconds since this function was first called (`0`on the first call).
  */
+static pthread_once_t ticks_once = PTHREAD_ONCE_INIT;
+
+#ifdef _WIN32
+static easyav1_timestamp ticks_start;
+#else
+static struct timespec ticks_start;
+#endif
+
+static void init_ticks(void)
+{
+#ifdef _WIN32
+    ticks_start = GetTickCount64();
+#else
+    (void) clock_gettime(CLOCK_MONOTONIC, &ticks_start);
+#endif
+}
+
 static easyav1_timestamp easyav1_get_ticks(void)
 {
 #ifdef _WIN32
-    static easyav1_timestamp start;
-    if (!start) {
-        start = GetTickCount64();
-    }
-    return GetTickCount64() - start;
+    pthread_once(&ticks_once, init_ticks);
+    return GetTickCount64() - ticks_start;
 #else
-    static struct timespec start;
     struct timespec now;
-    if (start.tv_sec == 0 && start.tv_nsec == 0) {
-        clock_gettime(CLOCK_MONOTONIC, &start);
-    }
+    pthread_once(&ticks_once, init_ticks);
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    return (now.tv_sec - ticks_start.tv_sec) * 1000 + (now.tv_nsec - ticks_start.tv_nsec) / 1000000;
 #endif
 }
 
@@ -1376,7 +1416,7 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
         }
 
         if (type == NESTEGG_TRACK_UNKNOWN) {
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unknown track type found, ignoring.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unknown track type found, ignoring.");
             continue;
         }
 
@@ -1396,13 +1436,13 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
                 continue;
             }
 
-            log(EASYAV1_LOG_LEVEL_INFO, "Found requested video track %u at webm track %u.",
+            easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested video track %u at webm track %u.",
                 easyav1->webm.video_tracks, track);
 
             easyav1->webm.video_tracks++;
 
             if (codec != NESTEGG_CODEC_AV1) {
-                log(EASYAV1_LOG_LEVEL_WARNING,
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
                     "Unsupported video codec found. Only AV1 codec is supported. Not displaying video.");
                 continue;
             }
@@ -1420,13 +1460,13 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
                 continue;
             }
 
-            log(EASYAV1_LOG_LEVEL_INFO, "Found requested audio track %u at webm track %u.",
+            easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested audio track %u at webm track %u.",
                 easyav1->webm.audio_tracks, track);
 
             easyav1->webm.audio_tracks++;
 
             if (codec != NESTEGG_CODEC_VORBIS) {
-                log(EASYAV1_LOG_LEVEL_WARNING,
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
                     "Unsupported audio codec found. Only vorbis codec is supported. Not playing audio.");
                 continue;
             }
@@ -1448,8 +1488,8 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
         }
     }
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Total video tracks: %u", easyav1->webm.video_tracks);
-    log(EASYAV1_LOG_LEVEL_INFO, "Total audio tracks: %u", easyav1->webm.audio_tracks);
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Total video tracks: %u", easyav1->webm.video_tracks);
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Total audio tracks: %u", easyav1->webm.audio_tracks);
 
     return EASYAV1_STATUS_OK;
 }
@@ -1470,7 +1510,12 @@ static easyav1_status init_video(easyav1_t *easyav1, unsigned int track)
         return EASYAV1_STATUS_ERROR;
     }
 
-    easyav1->video.fps = ms_to_internal_timestmap(easyav1, 1000) / frame_duration;
+    if (frame_duration > 0) {
+        easyav1->video.fps = ms_to_internal_timestamp(easyav1, 1000) / frame_duration;
+    } else {
+        easyav1->video.fps = 0;
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Video track has no valid frame duration; FPS reported as 0.");
+    }
 
     Dav1dSettings dav1d_settings;
     dav1d_default_settings(&dav1d_settings);
@@ -1493,7 +1538,7 @@ static easyav1_status init_video(easyav1_t *easyav1, unsigned int track)
         return EASYAV1_STATUS_ERROR;
     }
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Video initialized. Size: %ux%u, %u FPS.", easyav1->video.width, easyav1->video.height,
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Video initialized. Size: %ux%u, %u FPS.", easyav1->video.width, easyav1->video.height,
         easyav1->video.fps);
 
     return EASYAV1_STATUS_OK;
@@ -1504,14 +1549,14 @@ static easyav1_status init_audio(easyav1_t *easyav1, unsigned int track)
     unsigned int headers;
 
     if (nestegg_track_codec_data_count(easyav1->webm.context, track, &headers)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio codec header count.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio codec header count.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
 
     // Vorbis data should always have 3 headers
     if (headers != VORBIS_HEADERS_COUNT) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Vorbis data should always have 3 headers.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Vorbis data should always have 3 headers.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
@@ -1526,7 +1571,7 @@ static easyav1_status init_audio(easyav1_t *easyav1, unsigned int track)
         size_t header_size;
 
         if (nestegg_track_codec_data(easyav1->webm.context, track, header, &header_data, &header_size)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio codec header data for header %u.", header);
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio codec header data for header %u.", header);
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -1540,7 +1585,7 @@ static easyav1_status init_audio(easyav1_t *easyav1, unsigned int track)
         packet.packetno = header;
 
         if (vorbis_synthesis_headerin(&easyav1->audio.vorbis.info, &comment, &packet)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio codec header %u.", header);
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio codec header %u.", header);
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -1549,20 +1594,20 @@ static easyav1_status init_audio(easyav1_t *easyav1, unsigned int track)
     vorbis_comment_clear(&comment);
 
     if (vorbis_synthesis_init(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.info)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize vorbis synthesis.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize vorbis synthesis.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
 
     if (vorbis_block_init(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.block)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize vorbis block.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize vorbis block.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
 
     nestegg_audio_params params;
     if (nestegg_track_audio_params(easyav1->webm.context, track, &params)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio track parameters.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio track parameters.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
@@ -1579,7 +1624,7 @@ static easyav1_status init_audio(easyav1_t *easyav1, unsigned int track)
         return EASYAV1_STATUS_ERROR;
     }
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Audio initialized. Channels: %u, sample rate: %uhz.",
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Audio initialized. Channels: %u, sample rate: %uhz.",
         easyav1->audio.channels, easyav1->audio.sample_rate);
 
     return EASYAV1_STATUS_OK;
@@ -1642,7 +1687,7 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
     easyav1->audio.buffer = malloc(max_samples * sizeof(float));
 
     if (!easyav1->audio.buffer) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate audio buffer.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate audio buffer.");
         pthread_mutex_unlock(&easyav1->audio.mutex);
         set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
         return EASYAV1_STATUS_ERROR;
@@ -1660,7 +1705,7 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
 
     easyav1->audio.frame.pcm.deinterlaced = malloc(easyav1->audio.channels * sizeof(float *));
     if (!easyav1->audio.frame.pcm.deinterlaced) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate deinterlaced audio buffer.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate deinterlaced audio buffer.");
         pthread_mutex_unlock(&easyav1->audio.mutex);
         set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
         return EASYAV1_STATUS_ERROR;
@@ -1703,7 +1748,7 @@ easyav1_t *easyav1_init_from_custom_stream(const easyav1_stream *stream, const e
         easyav1->settings = *settings;
     } else {
         easyav1->settings = DEFAULT_SETTINGS;
-        log(EASYAV1_LOG_LEVEL_INFO, "No settings provided, using default settings.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "No settings provided, using default settings.");
     }
 
     nestegg_io io = {
@@ -1741,7 +1786,7 @@ easyav1_t *easyav1_init_from_custom_stream(const easyav1_stream *stream, const e
 
     easyav1->duration = internal_timestamp_to_ms(easyav1, duration);
 
-    log(EASYAV1_LOG_LEVEL_INFO, "File duration: %llu minutes and %llu seconds.",
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "File duration: %llu minutes and %llu seconds.",
         easyav1->duration / 60000, (easyav1->duration / 1000) % 60);
 
     if (init_webm_tracks(easyav1) == EASYAV1_STATUS_ERROR || sync_packet_queues(easyav1) != EASYAV1_STATUS_OK) {
@@ -1757,14 +1802,14 @@ easyav1_t *easyav1_init_from_memory(const void *data, size_t size, const easyav1
     easyav1_t *easyav1 = NULL;
 
     if (!data || !size) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Data is NULL or size is 0");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Data is NULL or size is 0");
         return NULL;
     }
 
     easyav1_memory *mem = malloc(sizeof(easyav1_memory));
 
     if (!mem) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate memory for memory stream");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate memory for memory stream");
         return NULL;
     }
 
@@ -1782,7 +1827,7 @@ easyav1_t *easyav1_init_from_memory(const void *data, size_t size, const easyav1
     easyav1 = easyav1_init_from_custom_stream(&memory_stream, settings);
 
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 handle from memory stream");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 handle from memory stream");
         free(mem);
         return NULL;
     }
@@ -1798,7 +1843,7 @@ easyav1_t *easyav1_init_from_file(FILE *f, const easyav1_settings *settings)
     easyav1_t *easyav1 = NULL;
 
     if (!f) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "File handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "File handle is NULL");
         return NULL;
     }
 
@@ -1812,7 +1857,7 @@ easyav1_t *easyav1_init_from_file(FILE *f, const easyav1_settings *settings)
     easyav1 = easyav1_init_from_custom_stream(&file_stream, settings);
 
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 structure from file handle");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 structure from file handle");
         if ((settings && settings->close_file_handle_on_destroy) ||
             (!settings && DEFAULT_SETTINGS.close_file_handle_on_destroy)) {
             fclose(f);
@@ -1833,21 +1878,21 @@ easyav1_t *easyav1_init_from_filename(const char *filename, const easyav1_settin
     easyav1_t *easyav1 = NULL;
 
     if (!filename) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Filename is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Filename is NULL");
         return NULL;
     }
 
     FILE *f = fopen(filename, "rb");
 
     if (!f) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to open file %s", filename);
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to open file %s", filename);
         return NULL;
     }
 
     easyav1 = easyav1_init_from_file(f, settings);
 
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 structure from file %s", filename);
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create easyav1 structure from file %s", filename);
         fclose(f);
         return NULL;
     }
@@ -1974,7 +2019,7 @@ static void release_packet_from_queue(easyav1_t *easyav1, easyav1_packet *packet
 
     // Should never happen
     if (packet != queue->items + queue->begin) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Released packet was not at the beginning of the queue.");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Released packet was not at the beginning of the queue.");
     }
 
     queue->begin = (queue->begin + 1) % queue->capacity;
@@ -2022,7 +2067,7 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
     int status = nestegg_read_packet(easyav1->webm.context, &packet);
 
     if (status < 0) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to read packet.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to read packet.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return NULL;
     }
@@ -2036,7 +2081,7 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
 
     if (nestegg_packet_track(packet, &track)) {
         nestegg_free_packet(packet);
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track number from packet.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track number from packet.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return NULL;
     }
@@ -2045,11 +2090,11 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
 
     if (track_type == -1) {
         nestegg_free_packet(packet);
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track type for track %u.", track);
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track type for track %u.", track);
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return NULL;
     } else if (track_type == NESTEGG_TRACK_UNKNOWN) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Skipping unknown track %u of type %d.", track, track_type);
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Skipping unknown track %u of type %d.", track, track_type);
         nestegg_free_packet(packet);
         return NULL;
     }
@@ -2077,7 +2122,7 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
 
     if (nestegg_packet_tstamp(packet, &packet_timestamp)) {
         nestegg_free_packet(packet);
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet timestamp.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet timestamp.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return NULL;
     }
@@ -2102,7 +2147,7 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
     int has_keyframe = nestegg_packet_has_keyframe(packet);
     if (has_keyframe == -1) {
         nestegg_free_packet(packet);
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get keyframe status.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get keyframe status.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return NULL;
     }
@@ -2124,7 +2169,7 @@ static easyav1_packet *prepare_new_packet(easyav1_t *easyav1)
             pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
         }
         nestegg_free_packet(packet);
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate memory for new packet.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate memory for new packet.");
         set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
         return NULL;
     }
@@ -2494,7 +2539,7 @@ static void *video_decoder_thread(void *arg)
 
         if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
             pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.decoder);
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode video packet.");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode video packet.");
 
             // Mark the packet as decoded and wake up the main thread so it
             // observes the error status instead of waiting forever for a
@@ -2534,7 +2579,7 @@ static void *video_decoder_thread(void *arg)
     pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_changed_status);
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Video decoder thread exiting.");
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Video decoder thread exiting.");
 
     return 0;
 }
@@ -2546,7 +2591,7 @@ static easyav1_status seek_sequence_header(easyav1_t *easyav1, easyav1_packet *p
     int result = dav1d_parse_sequence_header(&sequence_header, data, size);
 
     if (result < 0 && result != DAV1D_ERR(ENOENT)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to parse sequence header");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to parse sequence header");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
@@ -2570,7 +2615,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
     unsigned int chunks;
 
     if (nestegg_packet_count(packet->packet, &chunks)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet count");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet count");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
@@ -2582,7 +2627,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
         size_t size;
 
         if (nestegg_packet_data(packet->packet, chunk, &data, &size)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get data from packet");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get data from packet");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -2591,7 +2636,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
         int result = dav1d_data_wrap(&buf, data, size, free_nothing, 0);
 
         if (result < 0) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create data buffer");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create data buffer");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -2600,7 +2645,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
 
             result = dav1d_send_data(easyav1->video.context, &buf);
             if (result < 0 && result != DAV1D_ERR(EAGAIN)) {
-                log(EASYAV1_LOG_LEVEL_ERROR, "Failed to send data to AV1 decoder");
+                easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to send data to AV1 decoder");
                 set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
                 dav1d_data_unref(&buf);
                 return EASYAV1_STATUS_ERROR;
@@ -2619,7 +2664,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
                 if (result == DAV1D_ERR(EAGAIN)) {
                     continue;
                 }
-                log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get picture from AV1 decoder");
+                easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get picture from AV1 decoder");
                 set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
                 dav1d_data_unref(&buf);
                 return EASYAV1_STATUS_ERROR;
@@ -2632,7 +2677,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
                 pic->m.timestamp = packet->timestamp;
                 has_picture = EASYAV1_TRUE;
             } else {
-                log(EASYAV1_LOG_LEVEL_WARNING, "Multiple pictures in single packet are not supported.");
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Multiple pictures in single packet are not supported.");
                 dav1d_picture_unref(&temp_pic);
             }
 
@@ -2661,7 +2706,7 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
     if (get_seek_mode(easyav1) != NOT_SEEKING) {
         if (vorbis_synthesis_trackonly(&easyav1->audio.vorbis.block, &audio_packet) ||
             vorbis_synthesis_blockin(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.block)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             pthread_mutex_unlock(&easyav1->audio.mutex);
             return EASYAV1_STATUS_ERROR;
@@ -2675,7 +2720,7 @@ static easyav1_status decode_audio(easyav1_t *easyav1, easyav1_packet *packet, u
 
     if (vorbis_synthesis(&easyav1->audio.vorbis.block, &audio_packet) ||
         vorbis_synthesis_blockin(&easyav1->audio.vorbis.dsp, &easyav1->audio.vorbis.block)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to process audio packet.");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         pthread_mutex_unlock(&easyav1->audio.mutex);
         return EASYAV1_STATUS_ERROR;
@@ -2746,7 +2791,7 @@ static unsigned int prepare_audio_buffer_for_new_samples(easyav1_t *easyav1, int
     // If the audio buffer is too small for the incoming samples, we need to move the stored samples to fit the new ones
     unsigned int samples_to_move = decoded_samples + easyav1->audio.frame.samples - AUDIO_BUFFER_SIZE;
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Audio buffer full, moving %u samples to fit new samples.", samples_to_move);
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Audio buffer full, moving %u samples to fit new samples.", samples_to_move);
 
     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     easyav1_bool interlace_audio = easyav1->settings.interlace_audio;
@@ -2773,7 +2818,7 @@ static easyav1_status send_packet_data_to_decoder(easyav1_t *easyav1, easyav1_pa
     unsigned int chunks;
 
     if (nestegg_packet_count(packet->packet, &chunks)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet count");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get packet count");
         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
         return EASYAV1_STATUS_ERROR;
     }
@@ -2783,7 +2828,7 @@ static easyav1_status send_packet_data_to_decoder(easyav1_t *easyav1, easyav1_pa
         size_t size;
 
         if (nestegg_packet_data(packet->packet, chunk, &data, &size)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get data from packet");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get data from packet");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -2817,7 +2862,7 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
                 pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_packets);
             }
 
-            log(EASYAV1_LOG_LEVEL_INFO, "Waiting for video frame to be decoded.");
+            easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Waiting for video frame to be decoded.");
             pthread_cond_wait(&easyav1->video.decoder_thread.conditions.has_frames_to_display,
                 &easyav1->video.decoder_thread.mutexes.io);
 
@@ -2865,7 +2910,7 @@ static easyav1_status decode_packet(easyav1_t *easyav1, easyav1_packet *packet)
 easyav1_status easyav1_decode_next(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -2874,12 +2919,12 @@ easyav1_status easyav1_decode_next(easyav1_t *easyav1)
     }
 
     if (get_seek_mode(easyav1) != NOT_SEEKING) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
         return EASYAV1_STATUS_ERROR;
     }
 
     if (easyav1->playback.active == EASYAV1_TRUE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
         return EASYAV1_STATUS_OK;
     }
 
@@ -2940,7 +2985,7 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
     }
 
     if (get_seek_mode(easyav1) != NOT_SEEKING) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Cannot decode while seeking.");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -2948,7 +2993,7 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
     if (skip_unprocessed_frames == EASYAV1_TRUE &&
         timestamp - position > DECODE_UNTIL_SKIP_MS &&
         get_closest_cue_point(easyav1, position) < get_closest_cue_point(easyav1, timestamp)) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Decoder too far behind at %llu, skipping to requested timestamp %llu.",
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Decoder too far behind at %llu, skipping to requested timestamp %llu.",
             position, timestamp);
 
         pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
@@ -3033,12 +3078,12 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
 easyav1_status easyav1_decode_until(easyav1_t *easyav1, easyav1_timestamp timestamp)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
     if (easyav1->playback.active == EASYAV1_TRUE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
         return EASYAV1_STATUS_OK;
     }
 
@@ -3048,12 +3093,12 @@ easyav1_status easyav1_decode_until(easyav1_t *easyav1, easyav1_timestamp timest
 easyav1_status easyav1_decode_for(easyav1_t *easyav1, easyav1_timestamp time)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
     if (easyav1->playback.active == EASYAV1_TRUE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Cannot manually decode when using playback functions.");
         return EASYAV1_STATUS_OK;
     }
 
@@ -3134,7 +3179,7 @@ static void *easyav1_playback_thread(void *arg)
 easyav1_status easyav1_play(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -3147,12 +3192,12 @@ easyav1_status easyav1_play(easyav1_t *easyav1)
     }
 
     if (easyav1->playback.active == EASYAV1_TRUE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Playback is already active.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Playback is already active.");
         return EASYAV1_STATUS_OK;
     }
 
     if (pthread_mutex_init(&easyav1->playback.mutex, NULL)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize playback mutex.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to initialize playback mutex.");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -3163,7 +3208,7 @@ easyav1_status easyav1_play(easyav1_t *easyav1)
     easyav1->playback.seek.timestamp = 0;
 
     if (pthread_create(&easyav1->playback.thread, NULL, easyav1_playback_thread, easyav1)) {
-        log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create playback thread.");
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to create playback thread.");
         easyav1->playback.active = EASYAV1_FALSE;
         return EASYAV1_STATUS_ERROR;
     }
@@ -3201,12 +3246,12 @@ static void stop_playback_thread(easyav1_t *easyav1)
 void easyav1_stop(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return;
     }
 
     if (easyav1->playback.active == EASYAV1_FALSE) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Playback is not active.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Playback is not active.");
         return;
     }
 
@@ -3224,6 +3269,8 @@ static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_times
         return 0;
     }
 
+    const unsigned int max_clusters = 10000; // cap for corrupt cue lists
+
     unsigned int cluster = 0;
     int64_t start_pos;
     int64_t end_pos;
@@ -3232,7 +3279,7 @@ static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_times
 
     do {
         if (nestegg_get_cue_point(easyav1->webm.context, cluster, -1, &start_pos, &end_pos, &cue_timestamp)) {
-            log(EASYAV1_LOG_LEVEL_WARNING, "Failed to get cue point %u.", cluster);
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Failed to get cue point %u.", cluster);
             return closest;
         }
 
@@ -3245,7 +3292,7 @@ static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_times
         closest = cue_timestamp;
 
         cluster++;
-    } while (end_pos != -1);
+    } while (end_pos != -1 && cluster < max_clusters);
 
     return closest;
 }
@@ -3269,7 +3316,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
     }
 
     if (duration && timestamp >= duration) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Requested timestamp is beyond the end of the stream.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Requested timestamp is beyond the end of the stream.");
         timestamp = duration;
 
         if (status == EASYAV1_STATUS_FINISHED) {
@@ -3320,8 +3367,8 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-        if (nestegg_track_seek(easyav1->webm.context, track, ms_to_internal_timestmap(easyav1, corrected_timestamp))) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %llu.", corrected_timestamp);
+        if (nestegg_track_seek(easyav1->webm.context, track, ms_to_internal_timestamp(easyav1, corrected_timestamp))) {
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %llu.", corrected_timestamp);
             set_status(easyav1, EASYAV1_STATUS_IO_ERROR);
 
             if (paused_decoder == EASYAV1_TRUE) {
@@ -3448,7 +3495,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
                     // No keyframe found from the beginning of the file - this shouldn't happen, but just in case
                     if (corrected_timestamp == 0) {
-                        log(EASYAV1_LOG_LEVEL_ERROR,
+                        easyav1_log(EASYAV1_LOG_LEVEL_ERROR,
                             "Unable to seek, no sequence header or keyframes found. Aborting.");
                         set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
                         release_packet_from_queue(easyav1, packet);
@@ -3484,7 +3531,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
                     resume_video_decoder_thread(easyav1);
                 }
 
-                log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode packet when seeking.");
+                easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to decode packet when seeking.");
 
                 pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
                 easyav1->seek.mode = NOT_SEEKING;
@@ -3524,7 +3571,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
     easyav1_timestamp final_position = easyav1->position;
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-    log(EASYAV1_LOG_LEVEL_INFO, "Seeked to timestamp %llu from timestamp %llu.", final_position,
+    easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Seeked to timestamp %llu from timestamp %llu.", final_position,
         original_timestamp);
 
     return EASYAV1_STATUS_OK;
@@ -3543,12 +3590,12 @@ static void request_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp time
 easyav1_status easyav1_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp timestamp)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
     if (get_seek_mode(easyav1) != NOT_SEEKING) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Trying to seek while already seeking.");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Trying to seek while already seeking.");
         return EASYAV1_STATUS_OK;
     }
 
@@ -3563,7 +3610,7 @@ easyav1_status easyav1_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp t
 easyav1_status easyav1_seek_forward(easyav1_t *easyav1, easyav1_timestamp time)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -3577,7 +3624,7 @@ easyav1_status easyav1_seek_forward(easyav1_t *easyav1, easyav1_timestamp time)
 easyav1_status easyav1_seek_backward(easyav1_t *easyav1, easyav1_timestamp time)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -3600,7 +3647,7 @@ easyav1_status easyav1_seek_backward(easyav1_t *easyav1, easyav1_timestamp time)
 easyav1_bool easyav1_has_video_frame(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
@@ -3648,7 +3695,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.pixel_layout = EASYAV1_PIXEL_LAYOUT_UNKNOWN;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported pixel layout.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported pixel layout.");
             return EASYAV1_FALSE;
     }
 
@@ -3664,7 +3711,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.bits_per_color = EASYAV1_BITS_PER_COLOR_UNKNOWN;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported bit depth.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported bit depth.");
             return EASYAV1_FALSE;
     }
 
@@ -3677,7 +3724,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.color_space = EASYAV1_COLOR_SPACE_UNKNOWN;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color space.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color space.");
             return EASYAV1_FALSE;
     }
 
@@ -3720,7 +3767,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.color_primaries = EASYAV1_COLOR_PRIMARIES_UNSPECIFIED;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color primaries.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color primaries.");
             return EASYAV1_FALSE;
     }
 
@@ -3778,7 +3825,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.transfer_characteristics = EASYAV1_TRANSFER_CHARACTERISTICS_UNSPECIFIED;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported transfer characteristics.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported transfer characteristics.");
             return EASYAV1_FALSE;
     }
 
@@ -3827,7 +3874,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.matrix_coefficients = EASYAV1_MATRIX_COEFFICIENTS_UNSPECIFIED;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported matrix coefficients.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported matrix coefficients.");
             return EASYAV1_FALSE;
     }
 
@@ -3840,7 +3887,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
                 break;
         default:
             frame->properties.chroma_sample_position = EASYAV1_CHROMA_SAMPLE_POSITION_UNKNOWN;
-            log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported chroma sample position.");
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported chroma sample position.");
             return EASYAV1_FALSE;
     }
 
@@ -3850,7 +3897,7 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
 const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return NULL;
     }
 
@@ -3914,7 +3961,7 @@ const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1)
 uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -3930,7 +3977,7 @@ uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1)
 easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
@@ -3949,7 +3996,7 @@ easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1)
 const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return NULL;
     }
 
@@ -4001,7 +4048,7 @@ easyav1_settings easyav1_default_settings(void)
 easyav1_status easyav1_get_status(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -4017,7 +4064,7 @@ easyav1_status easyav1_get_status(easyav1_t *easyav1)
 easyav1_timestamp easyav1_get_current_timestamp(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4033,7 +4080,7 @@ easyav1_timestamp easyav1_get_current_timestamp(easyav1_t *easyav1)
 easyav1_bool easyav1_has_video_track(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
@@ -4043,7 +4090,7 @@ easyav1_bool easyav1_has_video_track(easyav1_t *easyav1)
 easyav1_bool easyav1_has_audio_track(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
@@ -4057,7 +4104,7 @@ easyav1_bool easyav1_has_audio_track(easyav1_t *easyav1)
 unsigned int easyav1_get_video_width(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4067,7 +4114,7 @@ unsigned int easyav1_get_video_width(easyav1_t *easyav1)
 unsigned int easyav1_get_video_height(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4077,7 +4124,7 @@ unsigned int easyav1_get_video_height(easyav1_t *easyav1)
 unsigned int easyav1_get_video_fps(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4087,7 +4134,7 @@ unsigned int easyav1_get_video_fps(easyav1_t *easyav1)
 unsigned int easyav1_get_audio_channels(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4101,7 +4148,7 @@ unsigned int easyav1_get_audio_channels(easyav1_t *easyav1)
 unsigned int easyav1_get_audio_sample_rate(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4115,7 +4162,7 @@ unsigned int easyav1_get_audio_sample_rate(easyav1_t *easyav1)
 easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1)
 {
     if (!easyav1 || !easyav1->webm.context) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return 0;
     }
 
@@ -4135,7 +4182,7 @@ unsigned int easyav1_get_total_audio_tracks(const easyav1_t *easyav1)
 easyav1_bool easyav1_is_finished(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_FALSE;
     }
 
@@ -4156,7 +4203,7 @@ easyav1_bool easyav1_is_finished(easyav1_t *easyav1)
 easyav1_settings easyav1_get_current_settings(easyav1_t *easyav1)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return DEFAULT_SETTINGS;
     }
 
@@ -4172,7 +4219,7 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
         int codec = nestegg_track_codec_id(easyav1->webm.context, track);
 
         if (codec == -1) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get codec for track %u.", track);
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get codec for track %u.", track);
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -4180,7 +4227,7 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
         int track_type = nestegg_track_type(easyav1->webm.context, track);
 
         if (track_type == -1) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track type.");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get track type.");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -4191,10 +4238,10 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
                 continue;
             }
 
-            log(EASYAV1_LOG_LEVEL_INFO, "Found requested video track %u at webm track %u.", current_track, track);
+            easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested video track %u at webm track %u.", current_track, track);
 
             if (codec != NESTEGG_CODEC_AV1) {
-                log(EASYAV1_LOG_LEVEL_WARNING,
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
                     "Unsupported video codec found. Only AV1 codec is supported. Not displaying video.");
                 return EASYAV1_STATUS_OK;
             }
@@ -4208,10 +4255,10 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
                 continue;
             }
 
-            log(EASYAV1_LOG_LEVEL_INFO, "Found requested audio track %u at webm track %u.", current_track, track);
+            easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested audio track %u at webm track %u.", current_track, track);
 
             if (codec != NESTEGG_CODEC_VORBIS) {
-                log(EASYAV1_LOG_LEVEL_WARNING,
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
                     "Unsupported audio codec found. Only vorbis codec is supported. Not playing audio.");
                 continue;
             }
@@ -4220,19 +4267,19 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
         }
     }
 
-    log(EASYAV1_LOG_LEVEL_WARNING, "Track was not found, disabling %s.", type == PACKET_TYPE_VIDEO ? "video" : "audio");
+    easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Track was not found, disabling %s.", type == PACKET_TYPE_VIDEO ? "video" : "audio");
     return EASYAV1_STATUS_OK;
 }
 
 easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_settings *settings)
 {
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
     if (!settings) {
-        log(EASYAV1_LOG_LEVEL_WARNING, "Settings are NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Settings are NULL");
         return EASYAV1_STATUS_ERROR;
     }
 
@@ -4266,7 +4313,7 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
 
         pthread_mutex_lock(&easyav1->audio.mutex);
 
-        if (old_settings.interlace_audio == EASYAV1_TRUE) {
+        if (old_settings.interlace_audio == EASYAV1_FALSE) {
             free(easyav1->audio.frame.pcm.deinterlaced);
             easyav1->audio.frame.pcm.deinterlaced = NULL;
         }
@@ -4285,7 +4332,7 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
         nestegg_audio_params params;
 
         if (nestegg_track_audio_params(easyav1->webm.context, easyav1->audio.track, &params)) {
-            log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio track parameters.");
+            easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get audio track parameters.");
             set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
             return EASYAV1_STATUS_ERROR;
         }
@@ -4325,7 +4372,7 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
         easyav1->position = position + 1;
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-        log(EASYAV1_LOG_LEVEL_INFO, "Settings changed, seeking to timestamp %llu.", position);
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Settings changed, seeking to timestamp %llu.", position);
 
         status = easyav1_seek_to_timestamp(easyav1, position);
 
@@ -4385,14 +4432,14 @@ void easyav1_destroy(easyav1_t **handle)
     easyav1_t *easyav1 = NULL;
 
     if (!handle) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return;
     }
 
     easyav1 = *handle;
 
     if (!easyav1) {
-        log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Handle is NULL");
         return;
     }
 
@@ -4419,7 +4466,7 @@ void easyav1_destroy(easyav1_t **handle)
                 free(easyav1->stream.data);
                 break;
             default:
-                log(EASYAV1_LOG_LEVEL_WARNING, "Unknown stream type");
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unknown stream type");
                 break;
         }
     }
@@ -4430,6 +4477,7 @@ void easyav1_destroy(easyav1_t **handle)
     pthread_mutex_destroy(&easyav1->video.decoder_thread.mutexes.status);
     pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_packets);
     pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_frames_to_display);
+    pthread_cond_destroy(&easyav1->video.decoder_thread.conditions.has_changed_status);
     pthread_mutex_destroy(&easyav1->audio.mutex);
 
     free(easyav1);
