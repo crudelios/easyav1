@@ -568,6 +568,10 @@ easyav1_status easyav1_decode_for(easyav1_t *easyav1, easyav1_timestamp time);
  *       There is no need to call `easyav1_stop` first. Do not call seek functions (or any other
  *       easyAV1 functions) from inside a callback.
  *
+ *       If a new seek is requested while the playback thread is still executing a previous one,
+ *       the in-progress seek is aborted and the latest requested timestamp is the one that gets
+ *       used (repeated seeks coalesce to the last request).
+ *
  * @param easyav1 The easyav1 instance.
  *
  * @return `EASYAV1_STATUS_OK` if successful, `EASYAV1_STATUS_ERROR` if there was an error.

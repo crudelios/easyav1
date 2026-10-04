@@ -3436,6 +3436,27 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
         while (1) {
             easyav1_packet *packet = get_next_packet(easyav1);
 
+            pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+            easyav1_bool superseded = easyav1->playback.seek.requested;
+            pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+            if (superseded == EASYAV1_TRUE) {
+                easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Seek interrupted by a newer seek request.");
+
+                release_packet_from_queue(easyav1, packet);
+
+                if (paused_decoder == EASYAV1_TRUE) {
+                    resume_video_decoder_thread(easyav1);
+                }
+
+                pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+                easyav1->seek.mode = NOT_SEEKING;
+                easyav1->seek.timestamp = 0;
+                pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
+
+                return EASYAV1_STATUS_OK;
+            }
+
             if (EASYAV1_STATUS_IS_ERROR(get_status(easyav1)) == EASYAV1_TRUE) {
                 if (paused_decoder == EASYAV1_TRUE) {
                     resume_video_decoder_thread(easyav1);
