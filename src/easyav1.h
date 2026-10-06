@@ -39,9 +39,9 @@
  *         }
  *
  *         // Audio: drain whatever samples are ready (don't wait for a "filled" buffer).
- *         const easyav1_audio_frame *audio_frame;
- *         while ((audio_frame = easyav1_get_audio_frame(easyav1)) != NULL) {
- *             // Do something with the audio frame.
+ *         const easyav1_audio_data *audio_data;
+ *         while ((audio_data = easyav1_get_audio_data(easyav1)) != NULL) {
+ *             // Do something with the audio data.
  *         }
  *     }
  *
@@ -308,25 +308,25 @@ typedef struct {
 
 
 /**
- * Audio frame.
+ * Audio data chunk.
  */
 typedef struct {
     unsigned int channels; // Number of channels.
-    unsigned int samples;  // Number of samples in this frame.
-    easyav1_timestamp timestamp; // The timestamp of the frame.
-    size_t bytes; // Number of bytes in this frame. This is equal to `samples * sizeof(float) * channels` if
+    unsigned int samples;  // Number of samples in this chunk.
+    easyav1_timestamp timestamp; // The timestamp of the chunk.
+    size_t bytes; // Number of bytes in this chunk. This is equal to `samples * sizeof(float) * channels` if
                   // `interlace_audio` is 1, and `samples * sizeof(float)` if `interlace_audio` is 0.
     union {
         const float **deinterlaced; // Deinterlaced audio samples.
         const float *interlaced;    // Interlaced audio samples.
     } pcm; // The PCM samples. This is either deinterlaced or interlaced depending on the `interlace_audio` setting.
-} easyav1_audio_frame;
+} easyav1_audio_data;
 
 /**
  * Video and audio callbacks.
  */
 typedef void(*easyav1_video_callback)(const easyav1_video_frame *frame, void *userdata);
-typedef void(*easyav1_audio_callback)(const easyav1_audio_frame *frame, void *userdata);
+typedef void(*easyav1_audio_callback)(const easyav1_audio_data *audio_data, void *userdata);
 
 
 /**
@@ -365,8 +365,8 @@ typedef enum {
  *    If this is set to `EASYAV1_TRUE`, the audio samples will be interleaved. If it is set to `EASYAV1_FALSE`,
  *    the samples will be deinterleaved.
  *
- *    Interleaved audio can be obtained by calling `easyav1_get_audio_frame` and accessing the `pcm.interlaced` field
- *    and deinterleaved audio can be obtained by calling `easyav1_get_audio_frame` and then accessing the
+ *    Interleaved audio can be obtained by calling `easyav1_get_audio_data` and accessing the `pcm.interlaced` field
+ *    and deinterleaved audio can be obtained by calling `easyav1_get_audio_data` and then accessing the
  *    `pcm.deinterlaced` field. Do note, though, that you can only use the appropriate field depending on the
  *    `interlace_audio` setting.
  *
@@ -390,7 +390,7 @@ typedef enum {
  *      The format of the callback should be: `void callback(const easyav1_video_frame *frame, void *userdata)`.
  *
  *   - `audio`: The audio callback to use. If this is set to `NULL`, no audio callback will be used.
- *      The format of the callback should be: `void callback(const easyav1_audio_frame *frame, void *userdata)`.
+ *      The format of the callback should be: `void callback(const easyav1_audio_data *audio_data, void *userdata)`.
  *
  *   - `userdata`: The userdata to pass to the callbacks.
  *
@@ -554,7 +554,7 @@ easyav1_status easyav1_decode_for(easyav1_t *easyav1, easyav1_timestamp time);
  *
  * This function will start decoding the video and audio in the background, syncing with the elapsed time.
  * If the video and audio callbacks are set, they will be called, otherwise you must get video and audio from
- * `easyav1_get_video_frame` and `easyav1_get_audio_frame` respectively.
+ * `easyav1_get_video_frame` and `easyav1_get_audio_data` respectively.
  * 
  * This function will not block, it will return immediately after starting the decoding process.
  * 
@@ -777,6 +777,19 @@ uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1);
 
 
 /**
+ * @brief Indicates whether audio samples are available to consume.
+ *
+ * Use this instead of relying on `easyav1_get_audio_data` returning `NULL` to detect that all
+ * audio has been delivered (e.g. the final, partial chunk at EOF).
+ *
+ * @param easyav1 The easyav1 instance.
+ *
+ * @return `EASYAV1_TRUE` if samples are available, `EASYAV1_FALSE` otherwise.
+ */
+easyav1_bool easyav1_has_audio_data(easyav1_t *easyav1);
+
+
+/**
  * @brief Indicates whether the audio sample ring is completely full.
  *
  * "Filled" means the ring (4096 samples per channel) has no free space left: the next audio
@@ -785,8 +798,11 @@ uint64_t easyav1_get_total_video_frames_processed(easyav1_t *easyav1);
  * fullness before consuming costs up to a full buffer of latency and, in background playback,
  * continuous sample loss.
  *
- * Prefer draining `easyav1_get_audio_frame` (consume whatever is in the ring, even a few
+ * Prefer draining `easyav1_get_audio_data` (consume whatever is in the ring, even a few
  * samples) over waiting for the buffer to fill.
+ *
+ * @note The final chunk at EOF is partial (fewer than 4096 samples per channel), so this getter
+ * will never report `EASYAV1_TRUE` for it — drain it with `easyav1_get_audio_data`.
  *
  * @note Known design issue: the audio buffer API is expected to change in a future release to
  * be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
@@ -801,18 +817,17 @@ easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1);
 
 
 /**
- * @brief Gets the current audio frame, if there are available samples.
+ * @brief Gets the current audio data, if there are available samples.
  *
- * The frame contains whatever samples are currently in the ring (even a few); see the
+ * The returned data contains whatever samples are currently in the ring (even a few); see the
  * `samples` and `bytes` fields for how much.
  *
- * The samples are *not* committed when you get the frame: the next audio decode (any
+ * The samples are *not* committed when you get them: the next audio decode (any
  * `easyav1_decode_*` call, or the playback thread's next decode in background playback) can
- * overwrite them in place and rewrite the frame's `samples`/`timestamp`/`bytes` fields.
- * Consume the frame before the next decode — or copy the samples if you need to keep them.
+ * overwrite them in place and rewrite the data's `samples`/`timestamp`/`bytes` fields.
+ * Consume them before the next decode — or copy the samples if you need to keep them.
  *
- * Calling this function will mark the samples in the frame as consumed, so you will only
- * receive them once.
+ * Calling this function will mark the samples as consumed, so you will only receive them once.
  *
  * @note Known design issue: the audio buffer API is expected to change in a future release to
  * be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
@@ -821,9 +836,9 @@ easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1);
  *
  * @param easyav1 The easyav1 instance.
  *
- * @return A pointer to the audio frame, or `NULL` if there are no samples to process.
+ * @return A pointer to the audio data, or `NULL` if there are no samples to process.
  */
-const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1);
+const easyav1_audio_data *easyav1_get_audio_data(easyav1_t *easyav1);
 
 
 /**

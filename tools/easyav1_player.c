@@ -160,9 +160,9 @@ static const struct {
 
 #define OPTION_COUNT (sizeof(option_list) / sizeof(option_list[0]))
 
-static void audio_callback(const easyav1_audio_frame *frame, void *userdata)
+static void audio_callback(const easyav1_audio_data *audio_data, void *userdata)
 {
-    SDL_PutAudioStreamData(data.SDL.audio_stream, frame->pcm.interlaced, frame->bytes);
+    SDL_PutAudioStreamData(data.SDL.audio_stream, audio_data->pcm.interlaced, audio_data->bytes);
 }
 
 const char *parse_file_name(const char *argv_name)

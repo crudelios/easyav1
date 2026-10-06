@@ -57,9 +57,9 @@ int main(void)
         // this thread while background playback is running is not thread-safe,
         // so some samples may be skipped — for real playback use the audio
         // callback instead (see MANUAL.md §7.2).
-        const easyav1_audio_frame *audio_frame;
-        while ((audio_frame = easyav1_get_audio_frame(easyav1)) != NULL) {
-            // Do something with the audio frame (e.g. push its samples to your audio device).
+        const easyav1_audio_data *audio_data;
+        while ((audio_data = easyav1_get_audio_data(easyav1)) != NULL) {
+            // Do something with the audio data (e.g. push its samples to your audio device).
         }
     }
 

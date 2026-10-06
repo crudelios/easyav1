@@ -32,7 +32,7 @@ manually. However, I've proof read the entire manual myself and made sure everyt
 4. [Initialization and settings](#4-initialization-and-settings)
 5. [Decoding and playback](#5-decoding-and-playback)
 6. [Video frames](#6-video-frames)
-7. [Audio frames](#7-audio-frames)
+7. [Audio data](#7-audio-data)
 8. [Examples](#8-examples)
 9. [Seeking](#9-seeking)
 10. [API quick reference](#10-api-quick-reference)
@@ -203,9 +203,8 @@ speed. You stop (pause) with `easyav1_stop` and resume with `easyav1_play` again
 
 **Axis 2 — how frames reach you. Either delivery works with *either* model:**
 
-**Polling.** Ask `easyav1_has_video_frame` / `easyav1_is_audio_buffer_filled` and take what's
-available with `easyav1_get_video_frame` / `easyav1_get_audio_frame` (for audio, you'll usually
-want to just drain `easyav1_get_audio_frame` directly — see [7.2](#72-is-there-audio--a-naming-nuance)).
+**Polling.** Ask `easyav1_has_video_frame` / `easyav1_has_audio_data` and take what's
+available with `easyav1_get_video_frame` / `easyav1_get_audio_data`.
 
 **Callbacks.** Register `settings.callbacks.video` and `settings.callbacks.audio`; easyAV1
 invokes them each time a frame is ready. In Model A they fire synchronously on *your* thread,
@@ -238,8 +237,8 @@ call — or a seek, or `easyav1_destroy`. In Model A nothing else can free them,
 callback model the callback ends exactly when delivery completes, so **you have full control
 over their lifetime**.
 
-**Audio frames** are different — and more fragile. The frame points into one shared sample
-ring, and the next audio decode **overwrites it**: `easyav1_get_audio_frame` only clears an
+**Audio data** is different — and more fragile. The chunk points into one shared sample
+ring, and the next audio decode **overwrites it**: `easyav1_get_audio_data` only clears an
 internal "has samples" flag, so the next decode resets `frame->samples` to `0` and writes the
 new samples starting at the *beginning* of the ring — on top of the ones you were holding. The
 `samples`/`timestamp`/`bytes` fields are rewritten too. In Model B that decode happens on the
@@ -247,10 +246,10 @@ playback thread, outside your control — and the audio path is **not synchroniz
 audio from your app thread while Model B runs is a data race. In practice, what this means is that every now and then the sound may pop or crackle. Nothing serious, but annoying nonetheless.
 
 This is a **known design flaw**: this part of the API is expected to change in a future
-release to be drain-friendly and thread-safe (see [7.2](#72-is-there-audio--a-naming-nuance)).
+release to be drain-friendly and thread-safe (see [7.2](#72-is-there-audio)).
 Until then, the safe patterns are: use the **audio callback** (in Model B it runs on the
 playback thread, so it's inherently serialized with the decoder — the recommended path there),
-or **copy the samples immediately** after `easyav1_get_audio_frame` if you need to keep them.
+or **copy the samples immediately** after `easyav1_get_audio_data` if you need to keep them.
 
 Consequences:
 
@@ -262,7 +261,7 @@ Consequences:
 3. **Want to hold or defer a frame? Copy it.** Video: copy the planes (their memory is freed
    by the next `easyav1_get_video_frame` — *even if that call returns `NULL`*). Audio: copy the
    samples immediately (they're overwritten by the next decode — see
-   [7.2](#72-is-there-audio--a-naming-nuance)).
+   [7.2](#72-is-there-audio)).
 
 ### 3.4 Time is measured in milliseconds
 
@@ -331,10 +330,10 @@ Here's the struct, field by field, with the "why does this exist" explanation (w
 | `enable_video` | `EASYAV1_TRUE` | Set to `EASYAV1_FALSE` to skip video decoding entirely. Saves a *lot* of CPU if you only care about the audio (or vice versa with `enable_audio`). |
 | `enable_audio` | `EASYAV1_TRUE` | Same idea for audio. A silent cinematic with `enable_audio = FALSE` will decode noticeably faster. |
 | `skip_unprocessed_frames` | `EASYAV1_TRUE` | If a decoded frame is still sitting undelivered when the next one is ready, drop the stale one. This is what keeps real-time playback smooth when your renderer hiccups: you always see the *freshest* frame. Set to `EASYAV1_FALSE` if you decode manually and guarantee you'll consume every frame (e.g. a benchmark, or an offline tool). |
-| `interlace_audio` | `EASYAV1_TRUE` | `TRUE`: audio arrives interleaved (`LRLR…`, a single `float*`). `FALSE`: planar (`float*[channels]`, one array per channel). Interleaved is what virtually every audio API (SDL, OpenAL, miniaudio…) wants directly; use planar only if your DSP pipeline is channel-based. See [Audio frames](#7-audio-frames). |
+| `interlace_audio` | `EASYAV1_TRUE` | `TRUE`: audio arrives interleaved (`LRLR…`, a single `float*`). `FALSE`: planar (`float*[channels]`, one array per channel). Interleaved is what virtually every audio API (SDL, OpenAL, miniaudio…) wants directly; use planar only if your DSP pipeline is channel-based. See [Audio data](#7-audio-data). |
 | `close_file_handle_on_destroy` | `EASYAV1_FALSE` | Who owns the resource decides what happens on `easyav1_destroy`: with `init_from_filename`, easyAV1 opened the file itself, so it **always** closes it (it's your only way of closing it, and the flag doesn't apply); with `init_from_file`, the file is yours, and this flag decides whether easyAV1 closes it for you; with `init_from_memory` and custom streams, your data/I-O is never freed or closed by easyAV1 — it only frees its own internal bookkeeping. |
 | `callbacks.video` | `NULL` | The video delivery callback: `void fn(const easyav1_video_frame *frame, void *userdata)`. Called each time a frame is ready — on *your* thread right after an `easyav1_decode_*` call (Model A), or from easyAV1's internal thread during `easyav1_play` (Model B). |
-| `callbacks.audio` | `NULL` | The audio delivery callback: `void fn(const easyav1_audio_frame *frame, void *userdata)`. Same threading rules as the video callback. |
+| `callbacks.audio` | `NULL` | The audio delivery callback: `void fn(const easyav1_audio_data *audio_data, void *userdata)`. Same threading rules as the video callback. |
 | `callbacks.userdata` | `NULL` | Opaque pointer handed to both callbacks. |
 | `video_track` | `0` | WebM can carry multiple video tracks (think language-dubbed video). This selects which one, counted among *video* tracks only. `0` is the first. |
 | `audio_track` | `0` | Same for audio tracks — handy for picking a dubbed audio track. |
@@ -402,8 +401,8 @@ while (easyav1_decode_next(easyav1) == EASYAV1_STATUS_OK) {
     }
     // Audio: drain whatever is ready — however many samples that is (see 7.2).
     // Consume it NOW (or copy it); don't wait for a "full" buffer.
-    const easyav1_audio_frame *a;
-    while ((a = easyav1_get_audio_frame(easyav1)) != NULL) {
+    const easyav1_audio_data *a;
+    while ((a = easyav1_get_audio_data(easyav1)) != NULL) {
         // submit a->pcm.interlaced, a->bytes (a->samples sample frames)
     }
 }
@@ -421,7 +420,7 @@ A few things to understand about this loop:
   video frame or one audio block, but video and audio alternate, so on some iterations you get a
   video frame, on others only audio (or a packet that doesn't yield anything you care about).
   That's why you check `easyav1_has_video_frame` after *every* decode call instead of assuming
-  one — and why you drain audio on every iteration (a `NULL` from `easyav1_get_audio_frame`
+  one — and why you drain audio on every iteration (an `EASYAV1_FALSE` from `easyav1_has_audio_data`
   simply means "nothing new since last time").
 - **Return values.** `EASYAV1_STATUS_OK` = keep going; `EASYAV1_STATUS_FINISHED` = clean end of
   file; `EASYAV1_STATUS_ERROR` = something went wrong (check `easyav1_get_status` for a detailed
@@ -470,7 +469,7 @@ Things to know:
   [3.2](#32-two-independent-axes-who-drives-the-decoder-and-how-frames-reach-you)).
   **For audio, the callback is the recommended path in Model B**: the audio path is not
   synchronized, so polling it from your app thread while the playback thread decodes is a data
-  race (see [7.2](#72-is-there-audio--a-naming-nuance)).
+  race (see [7.2](#72-is-there-audio)).
 - **If you use callbacks, they run on that internal thread.** Treat them like any
   foreign-thread callback: keep them short, don't block, and be careful with shared state
   (textures, audio streams). See [Thread-safety notes](#121-thread-safety-notes) for concrete
@@ -562,40 +561,40 @@ expensive at 1080p+ and you'll be tempted to buy the performance back with a YUV
 
 ---
 
-## 7. Audio frames
+## 7. Audio data
 
 easyAV1 always decodes Vorbis to **32-bit floating point PCM**, with samples in the
 `[-1.0, 1.0]` range. That's the native output of minivorbis, and it's also the format that
 modern audio APIs (SDL3, OpenAL, miniaudio) prefer — you can usually feed it straight in.
 
 ```c
-const easyav1_audio_frame *frame = easyav1_get_audio_frame(easyav1);
+const easyav1_audio_data *audio_data = easyav1_get_audio_data(easyav1);
 
-frame->channels;   // e.g. 2 for stereo
-frame->samples;    // number of sample *frames* in this chunk
-frame->timestamp;  // presentation time, in milliseconds
-frame->bytes;      // total payload size in bytes — handy for bulk API calls
-frame->pcm.interlaced;     // float* — L R L R … (when settings.interlace_audio == TRUE)
-frame->pcm.deinterlaced;   // float*[channels] — one contiguous array per channel (when FALSE)
+audio_data->channels;   // e.g. 2 for stereo
+audio_data->samples;    // number of sample *frames* in this chunk
+audio_data->timestamp;  // presentation time, in milliseconds
+audio_data->bytes;      // total payload size in bytes — handy for bulk API calls
+audio_data->pcm.interlaced;     // float* — L R L R … (when settings.interlace_audio == TRUE)
+audio_data->pcm.deinterlaced;   // float*[channels] — one contiguous array per channel (when FALSE)
 ```
 
 ### 7.1 Interleaved vs planar
 
 - **Interleaved** (`interlace_audio = EASYAV1_TRUE`, the default): one flat array,
-  `L R L R …`, length `samples * channels * sizeof(float)` = `frame->bytes`. This is what audio
-  device APIs expect, so 95% of integrations use the default and never think about it.
-- **Planar** (`interlace_audio = EASYAV1_FALSE`): `frame->pcm.deinterlaced[c]` points to
+  `L R L R …`, length `samples * channels * sizeof(float)` = `audio_data->bytes`. This is what
+  audio device APIs expect, so 95% of integrations use the default and never think about it.
+- **Planar** (`interlace_audio = EASYAV1_FALSE`): `audio_data->pcm.deinterlaced[c]` points to
   `samples` floats for channel `c`. Choose this only if your DSP is per-channel (e.g. you're
   computing per-channel levels or running per-channel effects).
 
 **Use the field that matches the setting.** With the default settings, read
-`frame->pcm.interlaced` (and `frame->bytes` for the size). If you flip `interlace_audio`,
-switch to `frame->pcm.deinterlaced` — the other union member is meaningless in that mode.
+`audio_data->pcm.interlaced` (and `audio_data->bytes` for the size). If you flip `interlace_audio`,
+switch to `audio_data->pcm.deinterlaced` — the other union member is meaningless in that mode.
 
-### 7.2 "Is there audio?" — a naming nuance
+### 7.2 "Is there audio?"
 
-Video has `easyav1_has_video_frame`; the audio equivalent is
-**`easyav1_is_audio_buffer_filled`** (yes, the names are asymmetric — that's the API). But note
+The direct equivalent of `easyav1_has_video_frame` is **`easyav1_has_audio_data`** — "are
+there samples waiting for me?". There is also **`easyav1_is_audio_buffer_filled`**, but note
 what it *actually* answers: "is the sample ring **completely full**?" — not "are there samples
 waiting for me?". A full ring is not a *ready* state; it's an *overflow-imminent* state — the
 next decode will discard the oldest unprocessed samples to make room. Waiting for fullness
@@ -606,19 +605,21 @@ decoding while you wait, continuous sample loss.
 **The right pattern is to drain, not to wait for fullness:**
 
 ```c
-const easyav1_audio_frame *a;
-while ((a = easyav1_get_audio_frame(easyav1)) != NULL) {
+const easyav1_audio_data *a;
+while ((a = easyav1_get_audio_data(easyav1)) != NULL) {
     // a->samples sample frames are waiting — consume them now (submit, or copy)
 }
 ```
 
-`easyav1_get_audio_frame` hands you *whatever is in the ring*, even a few samples, and its
-`samples`/`bytes` fields tell you exactly how much. `easyav1_is_audio_buffer_filled` remains
-as a convenience check — but treat `EASYAV1_TRUE` as a *warning* ("consume now or lose
+`easyav1_get_audio_data` hands you *whatever is in the ring*, even a few samples, and its
+`samples`/`bytes` fields tell you exactly how much. The final chunk at EOF is partial (fewer
+than 4096 samples), so the filled getter will never flag it — drain until
+`easyav1_get_audio_data` returns `NULL` or `easyav1_has_audio_data` returns `EASYAV1_FALSE`. `easyav1_is_audio_buffer_filled` remains as a
+convenience check — but treat `EASYAV1_TRUE` as a *warning* ("consume now or lose
 samples"), not as a green light.
 
 **Known design issue — this part of the API will change.** The audio path shares one ring
-buffer between "decoded, not yet consumed" and "being decoded"; `easyav1_get_audio_frame`
+buffer between "decoded, not yet consumed" and "being decoded"; `easyav1_get_audio_data`
 doesn't commit the samples it hands out (the next decode can overwrite them and rewrite
 `samples`/`timestamp`/`bytes` — see [3.3](#33-frames-are-fleeting)); and the path is not
 thread-safe, so polling it while a Model B playback runs is a data race. A future release will
@@ -627,7 +628,7 @@ rework this area to be drain-friendly and thread-safe. **Until then:**
 - **Model B: use the audio callback.** It runs on the playback thread, so it's serialized with
   the decoder — the only fully safe audio path there.
 - **Model A (or anywhere you must defer): copy the samples immediately** after
-  `easyav1_get_audio_frame` and work on your copy. Consume-before-next-decode also works in
+  `easyav1_get_audio_data` and work on your copy. Consume-before-next-decode also works in
   Model A (you pace the decodes yourself), but copying is what makes it robust.
 
 ---
@@ -742,13 +743,13 @@ static const SDL_FRect *aspect_rect(void)
     return &rect;
 }
 
-static void audio_cb(const easyav1_audio_frame *frame, void *userdata)
+static void audio_cb(const easyav1_audio_data *audio_data, void *userdata)
 {
     (void)userdata;
     // Default settings mean interleaved float32 — exactly what SDL_AudioStream wants.
     // This callback runs on the playback thread, serialized with the decoder —
     // it's the safe audio path in Model B (see 7.2).
-    SDL_PutAudioStreamData(g_audio_stream, frame->pcm.interlaced, frame->bytes);
+    SDL_PutAudioStreamData(g_audio_stream, audio_data->pcm.interlaced, audio_data->bytes);
 }
 
 int main(void)
@@ -857,7 +858,7 @@ int main(void)
 
 - **Delivery is split along thread-safety lines, not habit.** Audio *in*, callback: it runs
   on easyAV1's playback thread, serialized with the decoder — the safe audio path in Model B
-  (polling the audio buffer from the app thread is a data race, see [7.2](#72-is-there-audio--a-naming-nuance)).
+  (polling the audio buffer from the app thread is a data race, see [7.2](#72-is-there-audio)).
   Video *out*, polling: SDL's render calls must come from the render thread, and easyAV1
   allows exactly this — with no video callback registered the playback thread never consumes
   the frame queue, so polling `easyav1_has_video_frame` / `easyav1_get_video_frame` from the
@@ -1035,8 +1036,8 @@ while (running) {
 
     // --- 3. Audio: drain whatever samples are ready ------------------------------
     // (Don't wait for is_audio_buffer_filled — that's overflow-imminent, see 7.2.)
-    const easyav1_audio_frame *a;
-    while ((a = easyav1_get_audio_frame(easyav1)) != NULL) {
+    const easyav1_audio_data *a;
+    while ((a = easyav1_get_audio_data(easyav1)) != NULL) {
         SDL_PutAudioStreamData(audio_stream, a->pcm.interlaced, a->bytes);
     }
 
@@ -1114,7 +1115,7 @@ easyav1_seek_backward(easyav1, 5000);       // -5 s from the current position
 | Playback (Model B) | [`easyav1_play`](#easyav1_play), [`easyav1_stop`](#easyav1_stop), [`easyav1_get_status`](#easyav1_get_status) |
 | Seeking | [`easyav1_seek_to_timestamp`](#easyav1_seek_to_timestamp), [`easyav1_seek_forward`](#easyav1_seek_forward), [`easyav1_seek_backward`](#easyav1_seek_backward), [`easyav1_get_current_timestamp`](#easyav1_get_current_timestamp) |
 | Video frames | [`easyav1_has_video_frame`](#easyav1_has_video_frame), [`easyav1_get_video_frame`](#easyav1_get_video_frame), [`easyav1_get_total_video_frames_processed`](#easyav1_get_total_video_frames_processed) |
-| Audio frames | [`easyav1_is_audio_buffer_filled`](#easyav1_is_audio_buffer_filled), [`easyav1_get_audio_frame`](#easyav1_get_audio_frame) |
+| Audio data | [`easyav1_has_audio_data`](#easyav1_has_audio_data), [`easyav1_is_audio_buffer_filled`](#easyav1_is_audio_buffer_filled), [`easyav1_get_audio_data`](#easyav1_get_audio_data) |
 | Introspection | [`easyav1_has_video_track`](#easyav1_has_video_track), [`easyav1_has_audio_track`](#easyav1_has_audio_track), [`easyav1_get_total_video_tracks`](#easyav1_get_total_video_tracks), [`easyav1_get_total_audio_tracks`](#easyav1_get_total_audio_tracks), [`easyav1_get_video_width`](#easyav1_get_video_width), [`easyav1_get_video_height`](#easyav1_get_video_height), [`easyav1_get_video_fps`](#easyav1_get_video_fps), [`easyav1_get_audio_channels`](#easyav1_get_audio_channels), [`easyav1_get_audio_sample_rate`](#easyav1_get_audio_sample_rate), [`easyav1_get_duration`](#easyav1_get_duration), [`easyav1_is_finished`](#easyav1_is_finished) |
 
 The full documentation for every function — parameters, return values, edge cases — is in
@@ -1296,31 +1297,31 @@ See [6. Video frames](#6-video-frames) for how to interpret the planes and the s
 
 ### 11.5 Audio types
 
-`easyav1_audio_frame` — a decoded audio frame:
+`easyav1_audio_data` — a chunk of decoded audio:
 
 ```c
 typedef struct {
     unsigned int channels; // Number of channels.
-    unsigned int samples;  // Number of samples in this frame.
-    easyav1_timestamp timestamp; // The timestamp of the frame (ms).
-    size_t bytes; // Number of bytes in this frame. Equal to `samples * sizeof(float) * channels`
+    unsigned int samples;  // Number of samples in this chunk.
+    easyav1_timestamp timestamp; // The timestamp of the chunk (ms).
+    size_t bytes; // Number of bytes in this chunk. Equal to `samples * sizeof(float) * channels`
                   // if `interlace_audio` is 1, and `samples * sizeof(float)` if it is 0.
     union {
         const float **deinterlaced; // Deinterlaced audio samples.
         const float *interlaced;    // Interlaced audio samples.
     } pcm; // Either deinterlaced or interlaced, depending on the `interlace_audio` setting.
-} easyav1_audio_frame;
+} easyav1_audio_data;
 ```
 
 You may only use the `pcm` member that matches the `interlace_audio` setting you decoded
-with. See [7. Audio frames](#7-audio-frames) for the consumption semantics.
+with. See [7. Audio data](#7-audio-data) for the consumption semantics.
 
 ### 11.6 Callback types
 
 ```c
 // Video and audio callbacks.
 typedef void (*easyav1_video_callback)(const easyav1_video_frame *frame, void *userdata);
-typedef void (*easyav1_audio_callback)(const easyav1_audio_frame *frame, void *userdata);
+typedef void (*easyav1_audio_callback)(const easyav1_audio_data *audio_data, void *userdata);
 ```
 
 ### 11.7 Log levels
@@ -1530,7 +1531,7 @@ easyav1_status easyav1_play(easyav1_t *easyav1);
 Starts playing the video and audio (Model B — background playback, see
 [5.2](#52-model-b-in-detail-background-playback)). Decoding runs in the background, synced
 with elapsed time. If the video/audio callbacks are set, they are called; otherwise you must
-get video and audio from `easyav1_get_video_frame` and `easyav1_get_audio_frame`
+get video and audio from `easyav1_get_video_frame` and `easyav1_get_audio_data`
 respectively. This function does not block — it returns immediately after starting the
 decoding process. Call it after initializing the instance and setting the callbacks.
 
@@ -1676,10 +1677,25 @@ Gets the total number of video frames processed up to this point.
 | **`easyav1`** | The easyav1 instance. |
 | **Returns** | The total number of video frames processed. |
 
+#### `easyav1_has_audio_data`
+
+```c
+easyav1_bool easyav1_has_audio_data(easyav1_t *easyav1);
+```
+
+Indicates whether audio samples are available to consume. Use this instead of relying on
+`easyav1_get_audio_data` returning `NULL` to detect that all audio has been delivered (e.g.
+the final, partial chunk at EOF).
+
+| | |
+| --- | --- |
+| **`easyav1`** | The easyav1 instance. |
+| **Returns** | `EASYAV1_TRUE` if samples are available, `EASYAV1_FALSE` otherwise. |
+
 #### `easyav1_is_audio_buffer_filled`
 
 ```c
-easyav1_bool easyav1_is_audio_buffer_filled(const easyav1_t *easyav1);
+easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1);
 ```
 
 Indicates whether the audio sample ring is **completely full**. "Filled" means the ring
@@ -1688,8 +1704,11 @@ oldest unprocessed samples to make room. So `EASYAV1_TRUE` is a *warning* ("cons
 lose samples"), not a "ready to consume" signal. Waiting for fullness before consuming costs
 up to a full buffer of latency and, in background playback, continuous sample loss.
 
-Prefer draining `easyav1_get_audio_frame` (consume whatever is in the ring, even a few
+Prefer draining `easyav1_get_audio_data` (consume whatever is in the ring, even a few
 samples) over waiting for the buffer to fill.
+
+The final chunk at EOF is partial (fewer than 4096 samples per channel), so this getter will
+never report `EASYAV1_TRUE` for it — drain it with `easyav1_get_audio_data`.
 
 > **Known design issue:** the audio buffer API is expected to change in a future release to
 > be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
@@ -1701,25 +1720,24 @@ samples) over waiting for the buffer to fill.
 | **`easyav1`** | The easyav1 instance. |
 | **Returns** | `EASYAV1_TRUE` if the audio buffer is completely full, `EASYAV1_FALSE` otherwise. |
 
-See [7.2](#72-is-there-audio--a-naming-nuance) for the safe consumption patterns.
+See [7.2](#72-is-there-audio) for the safe consumption patterns.
 
-#### `easyav1_get_audio_frame`
+#### `easyav1_get_audio_data`
 
 ```c
-const easyav1_audio_frame *easyav1_get_audio_frame(easyav1_t *easyav1);
+const easyav1_audio_data *easyav1_get_audio_data(easyav1_t *easyav1);
 ```
 
-Gets the current audio frame, if there are available samples. The frame contains whatever
-samples are currently in the ring (even a few); see the `samples` and `bytes` fields for how
-much.
+Gets the current audio data, if there are available samples. The returned data contains
+whatever samples are currently in the ring (even a few); see the `samples` and `bytes`
+fields for how much.
 
-The samples are *not* committed when you get the frame: the next audio decode (any
+The samples are *not* committed when you get them: the next audio decode (any
 `easyav1_decode_*` call, or the playback thread's next decode in background playback) can
-overwrite them in place and rewrite the frame's `samples`/`timestamp`/`bytes` fields. Consume
-the frame before the next decode — or copy the samples if you need to keep them.
+overwrite them in place and rewrite the data's `samples`/`timestamp`/`bytes` fields. Consume
+them before the next decode — or copy the samples if you need to keep them.
 
-Calling this function marks the samples in the frame as consumed, so you will only receive
-them once.
+Calling this function marks the samples as consumed, so you will only receive them once.
 
 > **Known design issue:** the audio buffer API is expected to change in a future release to
 > be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
@@ -1729,7 +1747,7 @@ them once.
 | | |
 | --- | --- |
 | **`easyav1`** | The easyav1 instance. |
-| **Returns** | A pointer to the audio frame, or `NULL` if there are no samples to process. |
+| **Returns** | A pointer to the audio data, or `NULL` if there are no samples to process. |
 
 #### `easyav1_has_video_track`
 
@@ -1892,7 +1910,7 @@ Be clear-eyed about the trade-offs that make easyAV1 "easy":
 - **The audio buffer API is a known weak spot.** `easyav1_is_audio_buffer_filled` means
   "overflow imminent", not "ready"; the audio path is unsynchronized; and this area of the API
   is expected to change in a future release to be drain-friendly and thread-safe. See
-  [7.2](#72-is-there-audio--a-naming-nuance) for the safe patterns until then.
+  [7.2](#72-is-there-audio) for the safe patterns until then.
 - **Strides.** Re-read [6.2](#62-the-planes) if your video looks smeared or shifted — you
   indexed rows with `width` instead of `stride`.
 - **Thread safety of callbacks in Model B.** In background playback, callbacks are
@@ -1920,10 +1938,10 @@ The practical rules:
    pointers on present).
 5. **SDL from the decode thread is fine** *for thread-safe entry points* like
    `SDL_PutAudioStreamData`; rendering calls are not — do rendering on your render thread.
-6. **The audio path is not synchronized (known issue).** `easyav1_get_audio_frame` and the
+6. **The audio path is not synchronized (known issue).** `easyav1_get_audio_data` and the
    decoder's writes to the sample ring share no lock, so in Model B, polling audio from your app
    thread is a data race. Use the audio callback (same thread as the decoder) — or copy the
-   samples the instant you get them. See [7.2](#72-is-there-audio--a-naming-nuance).
+   samples the instant you get them. See [7.2](#72-is-there-audio).
 
 ---
 
@@ -1947,8 +1965,8 @@ offset is normal to add.
 **Audio clicks, gaps, or dropouts (especially in Model B).**
 You're probably consuming audio with `easyav1_is_audio_buffer_filled` — that means "wait until
 the ring is full", and the decoder discards the oldest samples when it overflows. Drain
-instead: loop `easyav1_get_audio_frame` and consume immediately — or, in Model B, move audio to
-the audio callback (see [7.2](#72-is-there-audio--a-naming-nuance)).
+instead: loop `easyav1_get_audio_data` and consume immediately — or, in Model B, move audio to
+the audio callback (see [7.2](#72-is-there-audio)).
 
 **The video stutters but the audio is fine (or vice versa).**
 If you're in Model A, make sure you're actually pacing (`easyav1_decode_for` with real elapsed
