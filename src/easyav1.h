@@ -756,7 +756,9 @@ easyav1_bool easyav1_has_video_frame(easyav1_t *easyav1);
 /**
  * @brief Gets the current video frame, if one is available.
  *
- * The returned frame is only valid until the next call to `easyav1_get_video_frame`.
+ * The returned frame is valid until the next call to `easyav1_get_video_frame`, or until
+ * `easyav1_update_settings` / `easyav1_destroy`. Copy the planes if you need them longer.
+ *
  * Calling this function will mark the frame as displayed, so you will only receive a decoded frame once.
  *
  * @param easyav1 The easyav1 instance.
@@ -804,11 +806,6 @@ easyav1_bool easyav1_has_audio_data(easyav1_t *easyav1);
  * @note The final chunk at EOF is partial (fewer than 4096 samples per channel), so this getter
  * will never report `EASYAV1_TRUE` for it — drain it with `easyav1_get_audio_data`.
  *
- * @note Known design issue: the audio buffer API is expected to change in a future release to
- * be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
- * callback is the safe delivery path — the audio path is not synchronized, so polling it from
- * another thread is a data race.
- *
  * @param easyav1 The easyav1 instance.
  *
  * @return `EASYAV1_TRUE` if the audio buffer is completely full, `EASYAV1_FALSE` otherwise.
@@ -822,17 +819,15 @@ easyav1_bool easyav1_is_audio_buffer_filled(easyav1_t *easyav1);
  * The returned data contains whatever samples are currently in the ring (even a few); see the
  * `samples` and `bytes` fields for how much.
  *
- * The samples are *not* committed when you get them: the next audio decode (any
- * `easyav1_decode_*` call, or the playback thread's next decode in background playback) can
- * overwrite them in place and rewrite the data's `samples`/`timestamp`/`bytes` fields.
- * Consume them before the next decode — or copy the samples if you need to keep them.
+ * In background playback (`easyav1_play`), the samples are copied into library-owned storage
+ * before being returned, so it is safe to poll this function from another thread while the
+ * playback thread decodes. In manual decoding the data points into the shared sample ring and
+ * the next audio decode can overwrite it in place — consume it before the next decode.
+ *
+ * The returned data is valid until the next call to `easyav1_get_audio_data`, or until
+ * `easyav1_update_settings` / `easyav1_destroy`. Copy the samples if you need them longer.
  *
  * Calling this function will mark the samples as consumed, so you will only receive them once.
- *
- * @note Known design issue: the audio buffer API is expected to change in a future release to
- * be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
- * callback is the safe delivery path — the audio path is not synchronized, so polling it from
- * another thread is a data race.
  *
  * @param easyav1 The easyav1 instance.
  *

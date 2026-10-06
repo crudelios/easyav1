@@ -232,6 +232,14 @@ struct easyav1_t {
 
         easyav1_audio_data data;           // The current audio data and metadata
 
+        /**
+         * Copy-out storage for playback mode
+         */
+        struct {
+            easyav1_audio_data data;       // The copied audio data and metadata
+            float *buffer;                 // Flat sample storage backing data
+        } playback;
+
         pthread_mutex_t mutex;   // The audio mutex - used to lock the vorbis context, the audio buffer and the audio data state
 
     } audio;
@@ -1695,10 +1703,24 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
 
     memset(easyav1->audio.buffer, 0, max_samples * sizeof(float));
 
+    easyav1->audio.playback.buffer = malloc(max_samples * sizeof(float));
+    if (!easyav1->audio.playback.buffer) {
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate playback audio buffer.");
+        pthread_mutex_unlock(&easyav1->audio.mutex);
+        set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
+        return EASYAV1_STATUS_ERROR;
+    }
+
+    memset(easyav1->audio.playback.buffer, 0, max_samples * sizeof(float));
+
     easyav1->audio.data.channels = easyav1->audio.channels;
+
+    easyav1->audio.playback.data.channels = easyav1->audio.channels;
+    easyav1->audio.playback.data.samples = 0;
 
     if (easyav1->settings.interlace_audio) {
         easyav1->audio.data.pcm.interlaced = easyav1->audio.buffer;
+        easyav1->audio.playback.data.pcm.interlaced = easyav1->audio.playback.buffer;
         pthread_mutex_unlock(&easyav1->audio.mutex);
         return EASYAV1_STATUS_OK;
     }
@@ -1712,6 +1734,17 @@ static easyav1_status prepare_audio_buffer(easyav1_t *easyav1)
     }
     for (unsigned int i = 0; i < easyav1->audio.channels; i++) {
         easyav1->audio.data.pcm.deinterlaced[i] = easyav1->audio.buffer + i * AUDIO_BUFFER_SIZE;
+    }
+
+    easyav1->audio.playback.data.pcm.deinterlaced = malloc(easyav1->audio.channels * sizeof(float *));
+    if (!easyav1->audio.playback.data.pcm.deinterlaced) {
+        easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to allocate deinterlaced playback audio buffer.");
+        pthread_mutex_unlock(&easyav1->audio.mutex);
+        set_status(easyav1, EASYAV1_STATUS_OUT_OF_MEMORY);
+        return EASYAV1_STATUS_ERROR;
+    }
+    for (unsigned int i = 0; i < easyav1->audio.channels; i++) {
+        easyav1->audio.playback.data.pcm.deinterlaced[i] = easyav1->audio.playback.buffer + i * AUDIO_BUFFER_SIZE;
     }
 
     pthread_mutex_unlock(&easyav1->audio.mutex);
@@ -3031,7 +3064,7 @@ static easyav1_status do_decode_until(easyav1_t *easyav1, easyav1_timestamp time
         easyav1_bool seek_requested = easyav1->playback.seek.requested;
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-        if (easyav1->playback.do_pause == EASYAV1_TRUE || seek_requested == EASYAV1_TRUE) {
+        if (seek_requested == EASYAV1_TRUE) {
             return status;
         }
 
@@ -3133,7 +3166,12 @@ static void *easyav1_playback_thread(void *arg)
         easyav1_timestamp position = easyav1->position;
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
+        // Decode outside the playback mutex so callbacks can take it (easyav1_get_audio_data does)
+        pthread_mutex_unlock(&easyav1->playback.mutex);
+
         status = do_decode_until(easyav1, position + (current_timestamp - last_timestamp));
+
+        pthread_mutex_lock(&easyav1->playback.mutex);
 
         if (EASYAV1_STATUS_IS_ERROR(status) == EASYAV1_TRUE) {
             break;
@@ -4044,33 +4082,59 @@ const easyav1_audio_data *easyav1_get_audio_data(easyav1_t *easyav1)
         return NULL;
     }
 
+    pthread_mutex_lock(&easyav1->playback.mutex);
+    easyav1_bool playing = easyav1->playback.active;
+
     pthread_mutex_lock(&easyav1->audio.mutex);
 
     if (!easyav1->audio.has_samples_in_buffer) {
         pthread_mutex_unlock(&easyav1->audio.mutex);
+        pthread_mutex_unlock(&easyav1->playback.mutex);
         return NULL;
     }
 
     easyav1->audio.has_samples_in_buffer = EASYAV1_FALSE;
 
-    easyav1_audio_data *data = &easyav1->audio.data;
-
-    if (data->samples == 0) {
+    if (easyav1->audio.data.samples == 0) {
         pthread_mutex_unlock(&easyav1->audio.mutex);
+        pthread_mutex_unlock(&easyav1->playback.mutex);
         return NULL;
     }
-
-    data->bytes = data->samples * sizeof(float);
-
-    pthread_mutex_unlock(&easyav1->audio.mutex);
 
     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
     easyav1_bool interlace_audio = easyav1->settings.interlace_audio;
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-    if (interlace_audio) {
-        data->bytes *= easyav1->audio.channels;
+    if (!playing) {
+        easyav1->audio.data.bytes = easyav1->audio.data.samples * sizeof(float);
+        if (interlace_audio) {
+            easyav1->audio.data.bytes *= easyav1->audio.channels;
+        }
+        pthread_mutex_unlock(&easyav1->audio.mutex);
+        pthread_mutex_unlock(&easyav1->playback.mutex);
+        return &easyav1->audio.data;
     }
+
+    easyav1_audio_data *data = &easyav1->audio.playback.data;
+
+    if (interlace_audio) {
+        memcpy(easyav1->audio.playback.buffer, easyav1->audio.buffer,
+            easyav1->audio.data.samples * easyav1->audio.channels * sizeof(float));
+        data->bytes = easyav1->audio.data.samples * easyav1->audio.channels * sizeof(float);
+    } else {
+        for (unsigned int channel = 0; channel < easyav1->audio.channels; channel++) {
+            memcpy(easyav1->audio.playback.buffer + channel * AUDIO_BUFFER_SIZE,
+                easyav1->audio.buffer + channel * AUDIO_BUFFER_SIZE,
+                easyav1->audio.data.samples * sizeof(float));
+        }
+        data->bytes = easyav1->audio.data.samples * sizeof(float);
+    }
+
+    data->samples = easyav1->audio.data.samples;
+    data->timestamp = easyav1->audio.data.timestamp;
+
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+    pthread_mutex_unlock(&easyav1->playback.mutex);
 
     return data;
 }
@@ -4328,6 +4392,10 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
     easyav1->settings = *settings;
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
+    pthread_mutex_lock(&easyav1->audio.mutex);
+    easyav1->audio.playback.data.samples = 0;
+    pthread_mutex_unlock(&easyav1->audio.mutex);
+
     easyav1_bool must_seek = EASYAV1_FALSE;
 
     easyav1_status status = EASYAV1_STATUS_OK;
@@ -4345,7 +4413,8 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
             pthread_mutex_unlock(&easyav1->audio.mutex);
         }
 
-        if (settings->enable_audio == EASYAV1_TRUE && settings->audio_track != old_settings.audio_track) {
+        if (settings->enable_audio == EASYAV1_TRUE &&
+            (old_settings.enable_audio == EASYAV1_FALSE || settings->audio_track != old_settings.audio_track)) {
             status = change_track(easyav1, PACKET_TYPE_AUDIO, settings->audio_track);
         }
 
@@ -4356,6 +4425,8 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
         if (old_settings.interlace_audio == EASYAV1_FALSE) {
             free(easyav1->audio.data.pcm.deinterlaced);
             easyav1->audio.data.pcm.deinterlaced = NULL;
+            free(easyav1->audio.playback.data.pcm.deinterlaced);
+            easyav1->audio.playback.data.pcm.deinterlaced = NULL;
         }
 
         free(easyav1->audio.buffer);
@@ -4393,7 +4464,8 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
             easyav1->video.active = EASYAV1_FALSE;
         }
 
-        if (settings->enable_video == EASYAV1_TRUE && settings->video_track != old_settings.video_track) {
+        if (settings->enable_video == EASYAV1_TRUE &&
+            (old_settings.enable_video == EASYAV1_FALSE || settings->video_track != old_settings.video_track)) {
             status = change_track(easyav1, PACKET_TYPE_VIDEO, settings->video_track);
         }
     }
@@ -4459,9 +4531,14 @@ static void destroy_audio(easyav1_t *easyav1)
     free(easyav1->audio.buffer);
     easyav1->audio.buffer = NULL;
 
+    free(easyav1->audio.playback.buffer);
+    easyav1->audio.playback.buffer = NULL;
+
     if (!easyav1->settings.interlace_audio) {
         free(easyav1->audio.data.pcm.deinterlaced);
         easyav1->audio.data.pcm.deinterlaced = NULL;
+        free(easyav1->audio.playback.data.pcm.deinterlaced);
+        easyav1->audio.playback.data.pcm.deinterlaced = NULL;
     }
 
     pthread_mutex_unlock(&easyav1->audio.mutex);

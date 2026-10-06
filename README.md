@@ -53,10 +53,9 @@ int main(void)
             // Do something with the video frame (e.g. upload its YUV planes to a texture).
         }
 
-        // Audio: drain whatever samples are ready. Note that polling audio from
-        // this thread while background playback is running is not thread-safe,
-        // so some samples may be skipped — for real playback use the audio
-        // callback instead (see MANUAL.md §7.2).
+        // Audio: drain whatever samples are ready. Polling is safe in background
+        // playback (easyav1_get_audio_data returns a copy) — the audio callback is
+        // still the lowest-latency path for real playback (see MANUAL.md §7.2).
         const easyav1_audio_data *audio_data;
         while ((audio_data = easyav1_get_audio_data(easyav1)) != NULL) {
             // Do something with the audio data (e.g. push its samples to your audio device).

@@ -237,19 +237,15 @@ call — or a seek, or `easyav1_destroy`. In Model A nothing else can free them,
 callback model the callback ends exactly when delivery completes, so **you have full control
 over their lifetime**.
 
-**Audio data** is different — and more fragile. The chunk points into one shared sample
-ring, and the next audio decode **overwrites it**: `easyav1_get_audio_data` only clears an
-internal "has samples" flag, so the next decode resets `frame->samples` to `0` and writes the
-new samples starting at the *beginning* of the ring — on top of the ones you were holding. The
-`samples`/`timestamp`/`bytes` fields are rewritten too. In Model B that decode happens on the
-playback thread, outside your control — and the audio path is **not synchronized**, so polling
-audio from your app thread while Model B runs is a data race. In practice, what this means is that every now and then the sound may pop or crackle. Nothing serious, but annoying nonetheless.
-
-This is a **known design flaw**: this part of the API is expected to change in a future
-release to be drain-friendly and thread-safe (see [7.2](#72-is-there-audio)).
-Until then, the safe patterns are: use the **audio callback** (in Model B it runs on the
-playback thread, so it's inherently serialized with the decoder — the recommended path there),
-or **copy the samples immediately** after `easyav1_get_audio_data` if you need to keep them.
+**Audio data** is different. In Model B (`easyav1_play`), `easyav1_get_audio_data` copies
+the samples into library-owned storage before returning them, so polling from your app thread
+is safe. In Model A, the returned data points into one shared sample ring, and the next audio
+decode **overwrites it**: `easyav1_get_audio_data` only clears an internal "has samples" flag,
+so the next decode resets the chunk's `samples` to `0` and writes the new samples starting at
+the *beginning* of the ring — on top of the ones you were holding (the `samples`/`timestamp`/
+`bytes` fields are rewritten too). The returned audio data is valid until the next call to
+`easyav1_get_audio_data` — or until `easyav1_update_settings` / `easyav1_destroy`. Copy the
+samples if you need them longer.
 
 Consequences:
 
@@ -259,8 +255,8 @@ Consequences:
    render code can't take the frame right now (backpressure), the behavior depends on
    `skip_unprocessed_frames` (see [Settings](#4-initialization-and-settings)).
 3. **Want to hold or defer a frame? Copy it.** Video: copy the planes (their memory is freed
-   by the next `easyav1_get_video_frame` — *even if that call returns `NULL`*). Audio: copy the
-   samples immediately (they're overwritten by the next decode — see
+   by the next `easyav1_get_video_frame` — *even if that call returns `NULL`*). Audio in
+   Model A: copy the samples immediately (they're overwritten by the next decode — see
    [7.2](#72-is-there-audio)).
 
 ### 3.4 Time is measured in milliseconds
@@ -618,18 +614,20 @@ than 4096 samples), so the filled getter will never flag it — drain until
 convenience check — but treat `EASYAV1_TRUE` as a *warning* ("consume now or lose
 samples"), not as a green light.
 
-**Known design issue — this part of the API will change.** The audio path shares one ring
-buffer between "decoded, not yet consumed" and "being decoded"; `easyav1_get_audio_data`
-doesn't commit the samples it hands out (the next decode can overwrite them and rewrite
-`samples`/`timestamp`/`bytes` — see [3.3](#33-frames-are-fleeting)); and the path is not
-thread-safe, so polling it while a Model B playback runs is a data race. A future release will
-rework this area to be drain-friendly and thread-safe. **Until then:**
+**Model B: you get a copy.** While `easyav1_play` runs, `easyav1_get_audio_data` copies the
+ring's contents into library-owned storage (under the audio lock, in the same critical section
+as clearing the "has samples" flag) and returns that — so polling from your app thread is safe
+and the audio callback is no longer the only safe path (it's still the lowest-latency one).
 
-- **Model B: use the audio callback.** It runs on the playback thread, so it's serialized with
-  the decoder — the only fully safe audio path there.
-- **Model A (or anywhere you must defer): copy the samples immediately** after
-  `easyav1_get_audio_data` and work on your copy. Consume-before-next-decode also works in
-  Model A (you pace the decodes yourself), but copying is what makes it robust.
+**Model A: consume before the next decode.** The returned data points into the shared ring and
+the next `easyav1_decode_*` overwrites it in place (see [3.3](#33-frames-are-fleeting)).
+Consume-before-next-decode works because you pace the decodes yourself — but copying the
+samples is what makes it robust if you ever defer.
+
+**Lifetime.** The returned audio data is valid until the next call to
+`easyav1_get_audio_data`, or until `easyav1_update_settings` / `easyav1_destroy` (the latter
+invalidates the stored copy, so a get right after an update returns empty until new samples
+are decoded).
 
 ---
 
@@ -857,14 +855,14 @@ int main(void)
 **What to notice:**
 
 - **Delivery is split along thread-safety lines, not habit.** Audio *in*, callback: it runs
-  on easyAV1's playback thread, serialized with the decoder — the safe audio path in Model B
-  (polling the audio buffer from the app thread is a data race, see [7.2](#72-is-there-audio)).
-  Video *out*, polling: SDL's render calls must come from the render thread, and easyAV1
-  allows exactly this — with no video callback registered the playback thread never consumes
-  the frame queue, so polling `easyav1_has_video_frame` / `easyav1_get_video_frame` from the
-  app loop is safe (see [5.2](#52-model-b-in-detail-background-playback)). Don't mix them
-  around: a *video* callback that renders into SDL from the playback thread, or an *audio*
-  poll from the main thread, are the two unsafe directions.
+  on easyAV1's playback thread, serialized with the decoder — the lowest-latency audio path
+  in Model B (polling `easyav1_get_audio_data` from the app thread is also safe, since it
+  returns a copy — see [7.2](#72-is-there-audio)). Video *out*, polling: SDL's render calls
+  must come from the render thread, and easyAV1 allows exactly this — with no video callback
+  registered the playback thread never consumes the frame queue, so polling
+  `easyav1_has_video_frame` / `easyav1_get_video_frame` from the app loop is safe (see
+  [5.2](#52-model-b-in-detail-background-playback)). Don't mix them around: a *video*
+  callback that renders into SDL from the playback thread is the unsafe direction.
 - **The entire upload is one call**: `SDL_UpdateYUVTexture` takes each plane's pointer and
   row pitch. `v->stride[i]` (bytes per row) goes straight into SDL's pitch arguments —
   never `width`, since planes may be padded (the classic smearing bug, see [6.2](#62-the-planes)).
@@ -1710,11 +1708,6 @@ samples) over waiting for the buffer to fill.
 The final chunk at EOF is partial (fewer than 4096 samples per channel), so this getter will
 never report `EASYAV1_TRUE` for it — drain it with `easyav1_get_audio_data`.
 
-> **Known design issue:** the audio buffer API is expected to change in a future release to
-> be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
-> callback is the safe delivery path — the audio path is not synchronized, so polling it from
-> another thread is a data race.
-
 | | |
 | --- | --- |
 | **`easyav1`** | The easyav1 instance. |
@@ -1732,17 +1725,15 @@ Gets the current audio data, if there are available samples. The returned data c
 whatever samples are currently in the ring (even a few); see the `samples` and `bytes`
 fields for how much.
 
-The samples are *not* committed when you get them: the next audio decode (any
-`easyav1_decode_*` call, or the playback thread's next decode in background playback) can
-overwrite them in place and rewrite the data's `samples`/`timestamp`/`bytes` fields. Consume
-them before the next decode — or copy the samples if you need to keep them.
+In background playback (`easyav1_play`), the samples are copied into library-owned storage
+before being returned, so it is safe to poll this function from another thread while the
+playback thread decodes. In manual decoding the data points into the shared sample ring and
+the next audio decode can overwrite it in place — consume it before the next decode.
+
+The returned data is valid until the next call to `easyav1_get_audio_data`, or until
+`easyav1_update_settings` / `easyav1_destroy`. Copy the samples if you need them longer.
 
 Calling this function marks the samples as consumed, so you will only receive them once.
-
-> **Known design issue:** the audio buffer API is expected to change in a future release to
-> be drain-friendly and thread-safe. In background playback (`easyav1_play`), the audio
-> callback is the safe delivery path — the audio path is not synchronized, so polling it from
-> another thread is a data race.
 
 | | |
 | --- | --- |
@@ -1907,10 +1898,10 @@ Be clear-eyed about the trade-offs that make easyAV1 "easy":
   accordingly.
 - **Frame pointers are temporary.** Re-read [3.3](#33-frames-are-fleeting) if you ever get
   garbage after a frame — you held the pointer too long.
-- **The audio buffer API is a known weak spot.** `easyav1_is_audio_buffer_filled` means
-  "overflow imminent", not "ready"; the audio path is unsynchronized; and this area of the API
-  is expected to change in a future release to be drain-friendly and thread-safe. See
-  [7.2](#72-is-there-audio) for the safe patterns until then.
+- **`easyav1_is_audio_buffer_filled` is a warning, not a ready signal.** It means "overflow
+  imminent", not "ready to consume" — prefer draining `easyav1_get_audio_data` instead. In
+  background playback it returns a copy, so polling it from your app thread is safe. See
+  [7.2](#72-is-there-audio).
 - **Strides.** Re-read [6.2](#62-the-planes) if your video looks smeared or shifted — you
   indexed rows with `width` instead of `stride`.
 - **Thread safety of callbacks in Model B.** In background playback, callbacks are
@@ -1938,10 +1929,10 @@ The practical rules:
    pointers on present).
 5. **SDL from the decode thread is fine** *for thread-safe entry points* like
    `SDL_PutAudioStreamData`; rendering calls are not — do rendering on your render thread.
-6. **The audio path is not synchronized (known issue).** `easyav1_get_audio_data` and the
-   decoder's writes to the sample ring share no lock, so in Model B, polling audio from your app
-   thread is a data race. Use the audio callback (same thread as the decoder) — or copy the
-   samples the instant you get them. See [7.2](#72-is-there-audio).
+6. **Audio in Model B.** Polling `easyav1_get_audio_data` from your app thread is safe — while
+   `easyav1_play` runs it copies the ring's contents under the audio lock and returns the copy.
+   The audio callback (same thread as the decoder) is still the lowest-latency path. In Model A,
+   copy the samples the instant you get them if you might defer. See [7.2](#72-is-there-audio).
 
 ---
 
