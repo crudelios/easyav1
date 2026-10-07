@@ -134,6 +134,8 @@ struct easyav1_t {
         unsigned int num_tracks;    // The total number of tracks in the webm file
         unsigned int video_tracks;  // The number of video tracks in the webm file
         unsigned int audio_tracks;  // The number of audio tracks in the webm file
+        unsigned int video_track;   // The webm track index of the selected video track
+        unsigned int audio_track;   // The webm track index of the selected audio track
     } webm;
 
 
@@ -1437,9 +1439,8 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
 
         if (type == NESTEGG_TRACK_VIDEO) {
 
-            // Video already found or disabled - skip
-            if (easyav1->settings.enable_video == EASYAV1_FALSE || has_video_track == EASYAV1_TRUE ||
-                easyav1->webm.video_tracks != easyav1->settings.video_track) {
+            // Video already found or not the requested track - skip
+            if (has_video_track == EASYAV1_TRUE || easyav1->webm.video_tracks != easyav1->settings.video_track) {
                 easyav1->webm.video_tracks++;
                 continue;
             }
@@ -1448,6 +1449,13 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
                 easyav1->webm.video_tracks, track);
 
             easyav1->webm.video_tracks++;
+
+            // Remember the webm track index even if video decoding is disabled, so seeks can use it
+            easyav1->webm.video_track = track;
+
+            if (easyav1->settings.enable_video == EASYAV1_FALSE) {
+                continue;
+            }
 
             if (codec != NESTEGG_CODEC_AV1) {
                 easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
@@ -1461,9 +1469,8 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
 
         if (type == NESTEGG_TRACK_AUDIO) {
 
-            // Audio already found or disabled - skip
-            if (easyav1->settings.enable_audio == EASYAV1_FALSE || has_audio_track == EASYAV1_TRUE ||
-                easyav1->webm.audio_tracks != easyav1->settings.audio_track) {
+            // Audio already found or not the requested track - skip
+            if (has_audio_track == EASYAV1_TRUE || easyav1->webm.audio_tracks != easyav1->settings.audio_track) {
                 easyav1->webm.audio_tracks++;
                 continue;
             }
@@ -1472,6 +1479,13 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
                 easyav1->webm.audio_tracks, track);
 
             easyav1->webm.audio_tracks++;
+
+            // Remember the webm track index even if audio decoding is disabled, so seeks can use it
+            easyav1->webm.audio_track = track;
+
+            if (easyav1->settings.enable_audio == EASYAV1_FALSE) {
+                continue;
+            }
 
             if (codec != NESTEGG_CODEC_VORBIS) {
                 easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
@@ -2608,6 +2622,11 @@ static void *video_decoder_thread(void *arg)
     handle_video_decoder_thread_command(easyav1);
 
     pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.status);
+
+    if (easyav1->video.decoder_thread.command == THREAD_COMMAND_STOP) {
+        easyav1->video.decoder_thread.command = THREAD_COMMAND_NONE;
+    }
+
     easyav1->video.decoder_thread.running = EASYAV1_FALSE;
     pthread_cond_signal(&easyav1->video.decoder_thread.conditions.has_changed_status);
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.status);
@@ -3365,13 +3384,26 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
     easyav1_timestamp original_timestamp = position;
     easyav1_timestamp corrected_timestamp = get_closest_cue_point(easyav1, timestamp);
 
+    // Seek through the video track when possible, as audio tracks often have no cue points. If seeking it
+    // fails, fall back to the other track, as all tracks share the same clusters.
     unsigned int track = 0;
+    unsigned int fallback_track = 0;
+    easyav1_bool has_fallback = EASYAV1_FALSE;
 
-    if (easyav1->video.active == EASYAV1_TRUE) {
-        track = easyav1->video.track;
-    } else {
-        track = easyav1->audio.track;
+    pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
+
+    if (easyav1->webm.video_tracks > easyav1->settings.video_track) {
+        track = easyav1->webm.video_track;
+
+        if (easyav1->webm.audio_tracks > easyav1->settings.audio_track) {
+            fallback_track = easyav1->webm.audio_track;
+            has_fallback = EASYAV1_TRUE;
+        }
+    } else if (easyav1->webm.audio_tracks > easyav1->settings.audio_track) {
+        track = easyav1->webm.audio_track;
     }
+
+    pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
     /**
      * Two-pass seek when there's video:
@@ -3405,7 +3437,10 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-        if (nestegg_track_seek(easyav1->webm.context, track, ms_to_internal_timestamp(easyav1, corrected_timestamp))) {
+        easyav1_timestamp seek_timestamp = ms_to_internal_timestamp(easyav1, corrected_timestamp);
+
+        if (nestegg_track_seek(easyav1->webm.context, track, seek_timestamp) &&
+            !(has_fallback == EASYAV1_TRUE && nestegg_track_seek(easyav1->webm.context, fallback_track, seek_timestamp) == 0)) {
             easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %llu.", corrected_timestamp);
             set_status(easyav1, EASYAV1_STATUS_IO_ERROR);
 
@@ -4344,6 +4379,8 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
 
             easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested video track %u at webm track %u.", current_track, track);
 
+            easyav1->webm.video_track = track;
+
             if (codec != NESTEGG_CODEC_AV1) {
                 easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
                     "Unsupported video codec found. Only AV1 codec is supported. Not displaying video.");
@@ -4360,6 +4397,8 @@ static easyav1_status change_track(easyav1_t *easyav1, easyav1_packet_type type,
             }
 
             easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Found requested audio track %u at webm track %u.", current_track, track);
+
+            easyav1->webm.audio_track = track;
 
             if (codec != NESTEGG_CODEC_VORBIS) {
                 easyav1_log(EASYAV1_LOG_LEVEL_WARNING,
@@ -4431,6 +4470,9 @@ easyav1_status easyav1_update_settings(easyav1_t *easyav1, const easyav1_setting
 
         free(easyav1->audio.buffer);
         easyav1->audio.buffer = NULL;
+
+        free(easyav1->audio.playback.buffer);
+        easyav1->audio.playback.buffer = NULL;
 
         pthread_mutex_unlock(&easyav1->audio.mutex);
 
