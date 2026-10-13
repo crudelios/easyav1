@@ -233,9 +233,9 @@ callbacks) is free and independent.
 ### 3.3 Frames are fleeting
 
 **Video frames** (pointer and memory) are valid until the next `easyav1_get_video_frame`
-call — or a seek, or `easyav1_destroy`. In Model A nothing else can free them, and in the
-callback model the callback ends exactly when delivery completes, so **you have full control
-over their lifetime**.
+call, or until `easyav1_update_settings` / `easyav1_destroy` — nothing else frees them (neither
+a seek nor a plain decode call). In the callback model the callback ends exactly when
+delivery completes, so **you have full control over their lifetime**.
 
 **Audio data** is different. In Model B (`easyav1_play`), `easyav1_get_audio_data` copies
 the samples into library-owned storage before returning them, so polling from your app thread
@@ -325,7 +325,7 @@ Here's the struct, field by field, with the "why does this exist" explanation (w
 | --- | --- | --- |
 | `enable_video` | `EASYAV1_TRUE` | Set to `EASYAV1_FALSE` to skip video decoding entirely. Saves a *lot* of CPU if you only care about the audio (or vice versa with `enable_audio`). |
 | `enable_audio` | `EASYAV1_TRUE` | Same idea for audio. A silent cinematic with `enable_audio = FALSE` will decode noticeably faster. |
-| `skip_unprocessed_frames` | `EASYAV1_TRUE` | If a decoded frame is still sitting undelivered when the next one is ready, drop the stale one. This is what keeps real-time playback smooth when your renderer hiccups: you always see the *freshest* frame. Set to `EASYAV1_FALSE` if you decode manually and guarantee you'll consume every frame (e.g. a benchmark, or an offline tool). |
+| `skip_unprocessed_frames` | `EASYAV1_TRUE` | `TRUE` (default): video frames are delivered to the video callback in *batches* after decoding, and if the decoder is more than 1 s behind the requested timestamp (and not already at the same cue point), it fast-seeks to the timestamp instead of decoding every frame in between — this is what keeps real-time playback smooth when your renderer hiccups: you always see the *freshest* frame. `FALSE`: each frame is delivered immediately as its packet is decoded, and every frame up to the requested timestamp is decoded. Set it to `FALSE` if you decode manually and guarantee you'll consume every frame (e.g. a benchmark, or an offline tool). |
 | `interlace_audio` | `EASYAV1_TRUE` | `TRUE`: audio arrives interleaved (`LRLR…`, a single `float*`). `FALSE`: planar (`float*[channels]`, one array per channel). Interleaved is what virtually every audio API (SDL, OpenAL, miniaudio…) wants directly; use planar only if your DSP pipeline is channel-based. See [Audio data](#7-audio-data). |
 | `close_file_handle_on_destroy` | `EASYAV1_FALSE` | Who owns the resource decides what happens on `easyav1_destroy`: with `init_from_filename`, easyAV1 opened the file itself, so it **always** closes it (it's your only way of closing it, and the flag doesn't apply); with `init_from_file`, the file is yours, and this flag decides whether easyAV1 closes it for you; with `init_from_memory` and custom streams, your data/I-O is never freed or closed by easyAV1 — it only frees its own internal bookkeeping. |
 | `callbacks.video` | `NULL` | The video delivery callback: `void fn(const easyav1_video_frame *frame, void *userdata)`. Called each time a frame is ready — on *your* thread right after an `easyav1_decode_*` call (Model A), or from easyAV1's internal thread during `easyav1_play` (Model B). |
@@ -349,6 +349,11 @@ easyav1_update_settings(easyav1, &current);
 
 `easyav1_update_settings` merges the new values into the live instance. Use it for things the
 player UI exposes: A/V offset nudging, switching track, toggling fast seeking.
+
+`enable_video` and `enable_audio` can also be toggled at runtime: disabling stops the track's
+decoding (and its callbacks), and re-enabling — even the *same* track — reconstructs the
+track's decoder and seeks back to the current position (on cueless files that re-seek is
+refused — see [9. Seeking](#9-seeking)).
 
 ### 4.4 Learning about your file
 
@@ -463,9 +468,9 @@ Things to know:
 - **Video callbacks are optional here.** You can omit them and *poll*
   `easyav1_has_video_frame` from your app loop — video frames simply wait in the queue (see
   [3.2](#32-two-independent-axes-who-drives-the-decoder-and-how-frames-reach-you)).
-  **For audio, the callback is the recommended path in Model B**: the audio path is not
-  synchronized, so polling it from your app thread while the playback thread decodes is a data
-  race (see [7.2](#72-is-there-audio)).
+  **For audio, both delivery paths are safe in Model B**: `easyav1_get_audio_data` returns a
+  copy, so polling it from your app thread is fine — the audio callback is still the
+  recommended, lowest-latency path (see [7.2](#72-is-there-audio)).
 - **If you use callbacks, they run on that internal thread.** Treat them like any
   foreign-thread callback: keep them short, don't block, and be careful with shared state
   (textures, audio streams). See [Thread-safety notes](#121-thread-safety-notes) for concrete
@@ -540,8 +545,9 @@ Three rules for working with planes:
 2. **Chroma is subsampled in YUV420** — the most common layout — meaning `data[1]`/`data[2]`
    are half the width and half the height of `data[0]`. (YUV422 is half width only; YUV444 is
    full size; YUV400 has no chroma planes at all.)
-3. **The pointer is temporary.** It's valid only until the pipeline advances — upload it to a
-   texture *before* calling any other easyAV1 function that decodes.
+3. **The pointer is temporary.** It's valid only until the next `easyav1_get_video_frame` call,
+   or until `easyav1_update_settings` / `easyav1_destroy` — upload it to a texture before any
+   of those happens.
 
 ### 6.3 Rendering YUV to the screen
 
@@ -595,7 +601,7 @@ what it *actually* answers: "is the sample ring **completely full**?" — not "a
 waiting for me?". A full ring is not a *ready* state; it's an *overflow-imminent* state — the
 next decode will discard the oldest unprocessed samples to make room. Waiting for fullness
 before consuming costs you up to a full buffer of latency (the ring holds 4096 samples per
-channel, ≈85–93 ms depending on sample rate) and, in Model B where the playback thread keeps
+channel, ≈85 ms at 48 kHz, ≈93 ms at 44.1 kHz) and, in Model B where the playback thread keeps
 decoding while you wait, continuous sample loss.
 
 **The right pattern is to drain, not to wait for fullness:**
@@ -625,9 +631,9 @@ Consume-before-next-decode works because you pace the decodes yourself — but c
 samples is what makes it robust if you ever defer.
 
 **Lifetime.** The returned audio data is valid until the next call to
-`easyav1_get_audio_data`, or until `easyav1_update_settings` / `easyav1_destroy` (the latter
-invalidates the stored copy, so a get right after an update returns empty until new samples
-are decoded).
+`easyav1_get_audio_data`, or until `easyav1_update_settings` / `easyav1_destroy` — both
+invalidate previously returned data. An update that triggers a seek also resets the audio ring,
+so a get right after such an update returns empty until new samples are decoded.
 
 ---
 
@@ -1095,11 +1101,24 @@ easyav1_seek_backward(easyav1, 5000);       // -5 s from the current position
   keyframe *before* the target — much faster, but you may appear a fraction of a second early.
   For a player UI with a scrub bar, fast is usually the right feel; for "jump to chapter
   mark" accuracy, keep the default.
+- **Fast seeking can be a no-op.** With `use_fast_seeking = EASYAV1_TRUE`, if the keyframe
+  before the target is at or *behind* the current position, easyAV1 does nothing at all —
+  it stays put and decoding simply catches up to the target (re-decoding from the keyframe
+  would only be slower). Backward fast seeks are unaffected.
+- **Files without cues: forward seeks only.** WebM's cues index is what makes seeking O(1)-ish.
+  In a file encoded without cues, easyAV1 can only seek *forward*: a target ahead of the
+  current position is reached by decoding forward from where the decoders are (with
+  `use_fast_seeking` the "seek" completes immediately and playback catches up; without it,
+  decoding runs until the exact target). A target behind the current position is not
+  supported: a warning is logged and the seek returns `EASYAV1_STATUS_ERROR`, but the status
+  stays `OK` — the stream keeps decoding and, in Model B, playback simply continues from the
+  current position.
+- **Disabled tracks don't stop seeking.** Seeks resolve through the video track (which holds
+  the keyframe cues), falling back to the audio track when there is no active video track —
+  so seeking works even with `enable_video = EASYAV1_FALSE`.
 - **Where are you now?** `easyav1_get_current_timestamp(easyav1)` returns the current position in
   ms — perfect for a progress bar (`position / easyav1_get_duration(easyav1)`), or as the base
   for relative seeks like the ±5 s above.
-- **WebM's cues index** is what makes seeking O(1)-ish; files encoded without cues will seek by
-  scanning, which is slow but still correct.
 
 ---
 
@@ -1341,7 +1360,7 @@ modify what you need. The fields:
 | --- | --- |
 | `easyav1_bool enable_video` | Whether video decoding is enabled. |
 | `easyav1_bool enable_audio` | Whether audio decoding is enabled. |
-| `easyav1_bool skip_unprocessed_frames` | If `EASYAV1_TRUE`, the decoder skips frames that have not been processed by the video callback. |
+| `easyav1_bool skip_unprocessed_frames` | `EASYAV1_TRUE` (default): frames are delivered to the video callback in *batches* after decoding, and the decoder fast-seeks to the requested timestamp instead of decoding every frame when it is more than 1 s behind it (and not at the same cue point). `EASYAV1_FALSE`: each frame is delivered immediately as its packet is decoded, and every frame up to the requested timestamp is decoded. |
 | `easyav1_bool interlace_audio` | If `EASYAV1_TRUE`, audio samples are interleaved (`pcm.interlaced`); if `EASYAV1_FALSE`, deinterleaved (`pcm.deinterlaced`). You can only use the field that matches this setting. |
 | `easyav1_bool close_file_handle_on_destroy` | Whether `easyav1_destroy` closes the `FILE` passed to `easyav1_init_from_file`. Ownership decides what happens on destroy: with `easyav1_init_from_filename` easyAV1 opened the file itself, so it *always* closes it (this setting does not apply); with `easyav1_init_from_file` the file belongs to you — `EASYAV1_TRUE` means easyAV1 closes it on destroy, `EASYAV1_FALSE` leaves it open for you; with `easyav1_init_from_memory` and `easyav1_init_from_custom_stream` your data/I-O is never freed or closed by easyAV1 — it only frees its own internal bookkeeping. |
 | `struct { easyav1_video_callback video; easyav1_audio_callback audio; void *userdata; } callbacks` | The callbacks to use. `video`/`audio` may be `NULL` (no callback of that kind); `userdata` is passed to both. Callback format: `void callback(const easyav1_video_frame *frame, void *userdata)` (or the audio variant). |
@@ -1453,7 +1472,7 @@ pointer): it destroys the instance and clears your pointer for you.
 #### `easyav1_get_current_settings`
 
 ```c
-easyav1_settings easyav1_get_current_settings(const easyav1_t *easyav1);
+easyav1_settings easyav1_get_current_settings(easyav1_t *easyav1);
 ```
 
 Gets the current settings of the easyav1 instance.
@@ -1540,6 +1559,10 @@ decoding process. Call it after initializing the instance and setting the callba
 > the seek after its current decode step and continues playing from the new position. There
 > is no need to call `easyav1_stop` first. Do not call seek functions (or any other easyAV1
 > functions) from inside a callback.
+>
+> If a new seek is requested while the playback thread is still executing a previous one, the
+> in-progress seek is aborted and the latest requested timestamp is the one that gets used
+> (repeated seeks coalesce to the last request).
 
 | | |
 | --- | --- |
@@ -1654,8 +1677,9 @@ const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1);
 ```
 
 Gets the current video frame, if one is available. The returned frame is only valid until
-the next call to `easyav1_get_video_frame`. Calling this function marks the frame as
-displayed, so you only receive a decoded frame once.
+the next call to `easyav1_get_video_frame`, or until `easyav1_update_settings` /
+`easyav1_destroy`. Copy the planes if you need them longer. Calling this function marks the
+frame as displayed, so you only receive a decoded frame once.
 
 | | |
 | --- | --- |
@@ -1743,7 +1767,7 @@ Calling this function marks the samples as consumed, so you will only receive th
 #### `easyav1_has_video_track`
 
 ```c
-easyav1_bool easyav1_has_video_track(const easyav1_t *easyav1);
+easyav1_bool easyav1_has_video_track(easyav1_t *easyav1);
 ```
 
 Indicates whether there is a video track in the file.
@@ -1756,7 +1780,7 @@ Indicates whether there is a video track in the file.
 #### `easyav1_has_audio_track`
 
 ```c
-easyav1_bool easyav1_has_audio_track(const easyav1_t *easyav1);
+easyav1_bool easyav1_has_audio_track(easyav1_t *easyav1);
 ```
 
 Indicates whether there is an audio track in the file.
@@ -1795,7 +1819,7 @@ Gets the total number of audio tracks in the file.
 #### `easyav1_get_video_width`
 
 ```c
-unsigned int easyav1_get_video_width(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_width(easyav1_t *easyav1);
 ```
 
 Gets the width of the video track.
@@ -1808,7 +1832,7 @@ Gets the width of the video track.
 #### `easyav1_get_video_height`
 
 ```c
-unsigned int easyav1_get_video_height(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_height(easyav1_t *easyav1);
 ```
 
 Gets the height of the video track.
@@ -1821,7 +1845,7 @@ Gets the height of the video track.
 #### `easyav1_get_video_fps`
 
 ```c
-unsigned int easyav1_get_video_fps(const easyav1_t *easyav1);
+unsigned int easyav1_get_video_fps(easyav1_t *easyav1);
 ```
 
 Gets the FPS of the video track.
@@ -1834,7 +1858,7 @@ Gets the FPS of the video track.
 #### `easyav1_get_audio_channels`
 
 ```c
-unsigned int easyav1_get_audio_channels(const easyav1_t *easyav1);
+unsigned int easyav1_get_audio_channels(easyav1_t *easyav1);
 ```
 
 Gets the number of audio channels.
@@ -1847,7 +1871,7 @@ Gets the number of audio channels.
 #### `easyav1_get_audio_sample_rate`
 
 ```c
-unsigned int easyav1_get_audio_sample_rate(const easyav1_t *easyav1);
+unsigned int easyav1_get_audio_sample_rate(easyav1_t *easyav1);
 ```
 
 Gets the audio sample rate.
@@ -1860,7 +1884,7 @@ Gets the audio sample rate.
 #### `easyav1_get_duration`
 
 ```c
-easyav1_timestamp easyav1_get_duration(const easyav1_t *easyav1);
+easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1);
 ```
 
 Gets the duration of the file.
