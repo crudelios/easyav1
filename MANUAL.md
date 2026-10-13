@@ -1116,6 +1116,12 @@ easyav1_seek_backward(easyav1, 5000);       // -5 s from the current position
 - **Disabled tracks don't stop seeking.** Seeks resolve through the video track (which holds
   the keyframe cues), falling back to the audio track when there is no active video track —
   so seeking works even with `enable_video = EASYAV1_FALSE`.
+- **Cues are queryable.** The file's cue points can be inspected directly:
+  `easyav1_get_total_cues` gives the count, `easyav1_get_timestamp_for_cue` the timestamp
+  of any 0-based index, `easyav1_get_closest_cue_point` the closest cue at or before a
+  given timestamp, and `easyav1_is_timestamp_a_cue_point` tells you whether a timestamp is
+  exactly a cue — all in ms (a file without cues reports 0 cues and
+  `EASYAV1_INVALID_TIMESTAMP`).
 - **Where are you now?** `easyav1_get_current_timestamp(easyav1)` returns the current position in
   ms — perfect for a progress bar (`position / easyav1_get_duration(easyav1)`), or as the base
   for relative seeks like the ±5 s above.
@@ -1131,6 +1137,7 @@ easyav1_seek_backward(easyav1, 5000);       // -5 s from the current position
 | Manual decoding (Model A) | [`easyav1_decode_next`](#easyav1_decode_next), [`easyav1_decode_until`](#easyav1_decode_until), [`easyav1_decode_for`](#easyav1_decode_for) |
 | Playback (Model B) | [`easyav1_play`](#easyav1_play), [`easyav1_stop`](#easyav1_stop), [`easyav1_get_status`](#easyav1_get_status) |
 | Seeking | [`easyav1_seek_to_timestamp`](#easyav1_seek_to_timestamp), [`easyav1_seek_forward`](#easyav1_seek_forward), [`easyav1_seek_backward`](#easyav1_seek_backward), [`easyav1_get_current_timestamp`](#easyav1_get_current_timestamp) |
+| Cues | [`easyav1_get_total_cues`](#easyav1_get_total_cues), [`easyav1_get_timestamp_for_cue`](#easyav1_get_timestamp_for_cue), [`easyav1_get_closest_cue_point`](#easyav1_get_closest_cue_point), [`easyav1_is_timestamp_a_cue_point`](#easyav1_is_timestamp_a_cue_point) |
 | Video frames | [`easyav1_has_video_frame`](#easyav1_has_video_frame), [`easyav1_get_video_frame`](#easyav1_get_video_frame), [`easyav1_get_total_video_frames_processed`](#easyav1_get_total_video_frames_processed) |
 | Audio data | [`easyav1_has_audio_data`](#easyav1_has_audio_data), [`easyav1_is_audio_buffer_filled`](#easyav1_is_audio_buffer_filled), [`easyav1_get_audio_data`](#easyav1_get_audio_data) |
 | Introspection | [`easyav1_has_video_track`](#easyav1_has_video_track), [`easyav1_has_audio_track`](#easyav1_has_audio_track), [`easyav1_get_total_video_tracks`](#easyav1_get_total_video_tracks), [`easyav1_get_total_audio_tracks`](#easyav1_get_total_audio_tracks), [`easyav1_get_video_width`](#easyav1_get_video_width), [`easyav1_get_video_height`](#easyav1_get_video_height), [`easyav1_get_video_fps`](#easyav1_get_video_fps), [`easyav1_get_audio_channels`](#easyav1_get_audio_channels), [`easyav1_get_audio_sample_rate`](#easyav1_get_audio_sample_rate), [`easyav1_get_duration`](#easyav1_get_duration), [`easyav1_is_finished`](#easyav1_is_finished) |
@@ -1164,6 +1171,10 @@ opaque pointer: you never touch its internals.
 `easyav1_timestamp` — the timestamp type (`uint64_t`), used for all timestamp-related
 operations. **All timestamps exposed by easyAV1 (frame timestamps, duration, seek positions,
 etc.) are in milliseconds.**
+
+`EASYAV1_INVALID_TIMESTAMP` — a sentinel timestamp value (`(easyav1_timestamp) -1`) indicating
+an invalid or missing timestamp (returned by the cue getters when there is no answer to
+the query).
 
 `easyav1_bool` — the boolean enumeration:
 
@@ -1893,6 +1904,62 @@ Gets the duration of the file.
 | --- | --- |
 | **`easyav1`** | The easyav1 instance. |
 | **Returns** | The duration of the file (in milliseconds), or `0` if there was an error. |
+
+#### `easyav1_get_total_cues`
+
+```c
+unsigned int easyav1_get_total_cues(easyav1_t *easyav1);
+```
+
+Gets the total number of cue points in the file.
+
+| | |
+| --- | --- |
+| **`easyav1`** | The easyav1 instance. |
+| **Returns** | The total number of cue points, or `0` if there was an error or the file has no cues. |
+
+#### `easyav1_get_timestamp_for_cue`
+
+```c
+easyav1_timestamp easyav1_get_timestamp_for_cue(easyav1_t *easyav1, unsigned int index);
+```
+
+Gets the timestamp of the cue point at the given index. Cue points are indexed 0-based,
+in the order they are enumerated in the file.
+
+| | |
+| --- | --- |
+| **`easyav1`** | The easyav1 instance. |
+| **`index`** | The 0-based index of the cue point. |
+| **Returns** | The timestamp of the cue point (in milliseconds), or `EASYAV1_INVALID_TIMESTAMP` if there was an error, the file has no cues or the index is out of range. |
+
+#### `easyav1_get_closest_cue_point`
+
+```c
+easyav1_timestamp easyav1_get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp);
+```
+
+Gets the closest cue point at or before the given timestamp.
+
+| | |
+| --- | --- |
+| **`easyav1`** | The easyav1 instance. |
+| **`timestamp`** | The timestamp (in milliseconds). |
+| **Returns** | The timestamp of the closest cue point at or before the given one (in milliseconds), or `EASYAV1_INVALID_TIMESTAMP` if there was an error, the file has no cues or no cue point is at or before the timestamp. |
+
+#### `easyav1_is_timestamp_a_cue_point`
+
+```c
+easyav1_bool easyav1_is_timestamp_a_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp);
+```
+
+Indicates whether the given timestamp is a cue point of the file.
+
+| | |
+| --- | --- |
+| **`easyav1`** | The easyav1 instance. |
+| **`timestamp`** | The timestamp (in milliseconds). |
+| **Returns** | `EASYAV1_TRUE` if the timestamp is exactly a cue point, `EASYAV1_FALSE` otherwise (including when there was an error or the file has no cues). |
 
 #### `easyav1_is_finished`
 

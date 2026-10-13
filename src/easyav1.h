@@ -87,6 +87,12 @@ typedef uint64_t easyav1_timestamp;
 
 
 /**
+ * A sentinel timestamp value indicating an invalid or missing timestamp.
+ */
+#define EASYAV1_INVALID_TIMESTAMP ((easyav1_timestamp) -1)
+
+
+/**
  * Boolean enumeration.
  */
 typedef enum {
@@ -844,6 +850,55 @@ const easyav1_audio_data *easyav1_get_audio_data(easyav1_t *easyav1);
  * @return The duration of the file, or `0` if there was an error.
  */
 easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1);
+
+
+/**
+ * @brief Gets the total number of cue points in the file.
+ *
+ * @param easyav1 The easyav1 instance.
+ *
+ * @return The total number of cue points, or `0` if there was an error or the file has no cues.
+ */
+unsigned int easyav1_get_total_cues(easyav1_t *easyav1);
+
+
+/**
+ * @brief Gets the timestamp of the cue point at the given index.
+ *
+ * Cue points are indexed 0-based, in the order they are enumerated in the file.
+ *
+ * @param easyav1 The easyav1 instance.
+ * @param index The 0-based index of the cue point.
+ *
+ * @return The timestamp of the cue point (in milliseconds), or
+ * `EASYAV1_INVALID_TIMESTAMP` if there was an error, the file has no cues or the index is out of range.
+ */
+easyav1_timestamp easyav1_get_timestamp_for_cue(easyav1_t *easyav1, unsigned int index);
+
+
+/**
+ * @brief Gets the closest cue point at or before the given timestamp.
+ *
+ * @param easyav1 The easyav1 instance.
+ * @param timestamp The timestamp (in milliseconds).
+ *
+ * @return The timestamp of the closest cue point at or before the given one (in milliseconds),
+ * or `EASYAV1_INVALID_TIMESTAMP` if there was an error, the file has no cues or no cue point is
+ * at or before the timestamp.
+ */
+easyav1_timestamp easyav1_get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp);
+
+
+/**
+ * @brief Indicates whether the given timestamp is a cue point of the file.
+ *
+ * @param easyav1 The easyav1 instance.
+ * @param timestamp The timestamp (in milliseconds).
+ *
+ * @return `EASYAV1_TRUE` if the timestamp is exactly a cue point, `EASYAV1_FALSE` otherwise
+ * (including when there was an error or the file has no cues).
+ */
+easyav1_bool easyav1_is_timestamp_a_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp);
 
 
 /**

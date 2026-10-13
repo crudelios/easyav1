@@ -50,8 +50,6 @@ typedef struct {
 
 #define DECODE_UNTIL_SKIP_MS 1000
 
-#define INVALID_TIMESTAMP ((easyav1_timestamp) -1)
-
 #define EASYAV1_STATUS_IS_ERROR(status) ((status) <= EASYAV1_STATUS_ERROR ? EASYAV1_TRUE : EASYAV1_FALSE)
 
 
@@ -136,6 +134,10 @@ struct easyav1_t {
         unsigned int audio_tracks;  // The number of audio tracks in the webm file
         unsigned int video_track;   // The webm track index of the selected video track
         unsigned int audio_track;   // The webm track index of the selected audio track
+        struct {
+            unsigned int total;        // The number of cue points in the file
+            easyav1_timestamp *timestamps; // The cue points' timestamps in ms, in enumeration order
+        } cues;
     } webm;
 
 
@@ -1516,6 +1518,63 @@ static easyav1_status init_webm_tracks(easyav1_t *easyav1)
     return EASYAV1_STATUS_OK;
 }
 
+/**
+ * @brief Caches all of the file's cue points.
+ *
+ * WebM cues are static once parsed, so the timestamps (converted to ms) are read once at init.
+ *
+ * @param easyav1 The easyav1 context to cache the cues for.
+ *
+ * @return `EASYAV1_STATUS_OK` on success, `EASYAV1_STATUS_ERROR` on error.
+ */
+static easyav1_status init_cue_cache(easyav1_t *easyav1)
+{
+    if (!nestegg_has_cues(easyav1->webm.context)) {
+        return EASYAV1_STATUS_OK;
+    }
+
+    const unsigned int max_clusters = 10000; // cap for corrupt cue lists
+
+    easyav1_timestamp *cue_timestamps = NULL;
+    unsigned int capacity = 0;
+    unsigned int count = 0;
+    int64_t start_pos;
+    int64_t end_pos;
+    easyav1_timestamp cue_timestamp;
+
+    for (unsigned int cluster = 0; cluster < max_clusters; cluster++) {
+        if (nestegg_get_cue_point(easyav1->webm.context, cluster, -1, &start_pos, &end_pos, &cue_timestamp)) {
+            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Failed to get cue point %u.", cluster);
+            break;
+        }
+
+        if (count == capacity) {
+            const unsigned int new_capacity = capacity == 0 ? 16 : capacity * 2;
+            easyav1_timestamp *grown = realloc(cue_timestamps, new_capacity * sizeof(easyav1_timestamp));
+
+            if (!grown) {
+                LOG_AND_SET_ERROR(EASYAV1_STATUS_OUT_OF_MEMORY, "Failed to allocate memory for the cue cache.");
+                free(cue_timestamps);
+                return EASYAV1_STATUS_ERROR;
+            }
+
+            cue_timestamps = grown;
+            capacity = new_capacity;
+        }
+
+        cue_timestamps[count++] = internal_timestamp_to_ms(easyav1, cue_timestamp);
+
+        if (end_pos == -1) {
+            break;
+        }
+    }
+
+    easyav1->webm.cues.total = count;
+    easyav1->webm.cues.timestamps = cue_timestamps;
+
+    return EASYAV1_STATUS_OK;
+}
+
 static easyav1_status init_video(easyav1_t *easyav1, unsigned int track)
 {
     nestegg_video_params params;
@@ -1836,7 +1895,8 @@ easyav1_t *easyav1_init_from_custom_stream(const easyav1_stream *stream, const e
     easyav1_log(EASYAV1_LOG_LEVEL_INFO, "File duration: %llu minutes and %llu seconds.",
         easyav1->duration / 60000, (easyav1->duration / 1000) % 60);
 
-    if (init_webm_tracks(easyav1) == EASYAV1_STATUS_ERROR || sync_packet_queues(easyav1) != EASYAV1_STATUS_OK) {
+    if (init_webm_tracks(easyav1) == EASYAV1_STATUS_ERROR || sync_packet_queues(easyav1) != EASYAV1_STATUS_OK ||
+        init_cue_cache(easyav1) == EASYAV1_STATUS_ERROR) {
         easyav1_destroy(&easyav1);
         return NULL;
     }
@@ -3325,34 +3385,18 @@ void easyav1_stop(easyav1_t *easyav1)
 
 static easyav1_timestamp get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp)
 {
-    if (!nestegg_has_cues(easyav1->webm.context)) {
-        return 0;
-    }
+    // Unlike easyav1_get_closest_cue_point, this returns 0 when no cue is before the
+    // timestamp (including cueless files) - the seek path relies on that.
 
-    const unsigned int max_clusters = 10000; // cap for corrupt cue lists
-
-    unsigned int cluster = 0;
-    int64_t start_pos;
-    int64_t end_pos;
-    easyav1_timestamp cue_timestamp;
     easyav1_timestamp closest = 0;
 
-    do {
-        if (nestegg_get_cue_point(easyav1->webm.context, cluster, -1, &start_pos, &end_pos, &cue_timestamp)) {
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Failed to get cue point %u.", cluster);
-            return closest;
-        }
-
-        cue_timestamp = internal_timestamp_to_ms(easyav1, cue_timestamp);
-
-        if (cue_timestamp >= timestamp) {
+    for (unsigned int cluster = 0; cluster < easyav1->webm.cues.total; cluster++) {
+        if (easyav1->webm.cues.timestamps[cluster] >= timestamp) {
             break;
         }
 
-        closest = cue_timestamp;
-
-        cluster++;
-    } while (end_pos != -1 && cluster < max_clusters);
+        closest = easyav1->webm.cues.timestamps[cluster];
+    }
 
     return closest;
 }
@@ -4350,6 +4394,71 @@ easyav1_timestamp easyav1_get_duration(easyav1_t *easyav1)
     return easyav1->duration;
 }
 
+unsigned int easyav1_get_total_cues(easyav1_t *easyav1)
+{
+    if (!easyav1 || !easyav1->webm.context) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        return 0;
+    }
+
+    return easyav1->webm.cues.total;
+}
+
+easyav1_timestamp easyav1_get_timestamp_for_cue(easyav1_t *easyav1, unsigned int index)
+{
+    if (!easyav1 || !easyav1->webm.context) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        return EASYAV1_INVALID_TIMESTAMP;
+    }
+
+    if (index >= easyav1->webm.cues.total) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Cue index %u is out of range.", index);
+        return EASYAV1_INVALID_TIMESTAMP;
+    }
+
+    return easyav1->webm.cues.timestamps[index];
+}
+
+easyav1_timestamp easyav1_get_closest_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp)
+{
+    if (!easyav1 || !easyav1->webm.context) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        return EASYAV1_INVALID_TIMESTAMP;
+    }
+
+    easyav1_timestamp closest = EASYAV1_INVALID_TIMESTAMP;
+
+    for (unsigned int cue = 0; cue < easyav1->webm.cues.total; cue++) {
+        if (easyav1->webm.cues.timestamps[cue] > timestamp) {
+            break;
+        }
+
+        closest = easyav1->webm.cues.timestamps[cue];
+    }
+
+    return closest;
+}
+
+easyav1_bool easyav1_is_timestamp_a_cue_point(easyav1_t *easyav1, easyav1_timestamp timestamp)
+{
+    if (!easyav1 || !easyav1->webm.context) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Handle is NULL");
+        return EASYAV1_FALSE;
+    }
+
+    for (unsigned int cue = 0; cue < easyav1->webm.cues.total; cue++) {
+        if (easyav1->webm.cues.timestamps[cue] > timestamp) {
+            break;
+        }
+
+        if (easyav1->webm.cues.timestamps[cue] == timestamp) {
+            return EASYAV1_TRUE;
+        }
+    }
+
+    return EASYAV1_FALSE;
+}
+
 unsigned int easyav1_get_total_video_tracks(const easyav1_t *easyav1)
 {
     return easyav1 ? easyav1->webm.video_tracks : 0;
@@ -4657,6 +4766,8 @@ void easyav1_destroy(easyav1_t **handle)
     if (easyav1->webm.context) {
         nestegg_destroy(easyav1->webm.context);
     }
+
+    free(easyav1->webm.cues.timestamps);
 
     if (easyav1->stream.data) {
         switch (easyav1->stream.type) {
