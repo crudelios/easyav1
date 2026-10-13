@@ -160,7 +160,7 @@ struct easyav1_t {
 
         uint64_t processed_frames;  // The number of frames processed by the decoder
 
-        easyav1_video_frame frame; // The current video frame data and metadata
+        easyav1_video_frame frame;  // The current video frame data and metadata
 
         /**
          * The video frame queue - used to store the video frames in a queue, to be processed later
@@ -2716,7 +2716,7 @@ static easyav1_status decode_video(easyav1_t *easyav1, easyav1_packet *packet, D
                 if (result == DAV1D_ERR(EAGAIN)) {
                     continue;
                 }
-                easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get picture from AV1 decoder");
+                easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to get picture from AV1 decoder (code %d)", result);
                 set_status(easyav1, EASYAV1_STATUS_DECODER_ERROR);
                 dav1d_data_unref(&buf);
                 return EASYAV1_STATUS_ERROR;
@@ -3217,7 +3217,10 @@ static void *easyav1_playback_thread(void *arg)
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         if (should_seek == EASYAV1_TRUE) {
-            if (do_seek_to_timestamp(easyav1, seek_timestamp) == EASYAV1_STATUS_ERROR) {
+            // A failed seek only stops playback when it also errored the status - e.g. a backward seek
+            // on a cueless stream is refused but playback simply continues from the current position.
+            if (do_seek_to_timestamp(easyav1, seek_timestamp) == EASYAV1_STATUS_ERROR &&
+                EASYAV1_STATUS_IS_ERROR(get_status(easyav1)) == EASYAV1_TRUE) {
                 break;
             }
 
@@ -3361,6 +3364,7 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
     easyav1_status status = easyav1->status;
     easyav1_timestamp position = easyav1->position;
     easyav1_timestamp duration = easyav1_get_duration(easyav1);
+    easyav1_bool use_fast_seeking = easyav1->settings.use_fast_seeking;
 
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
@@ -3383,6 +3387,26 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
     easyav1_timestamp original_timestamp = position;
     easyav1_timestamp corrected_timestamp = get_closest_cue_point(easyav1, timestamp);
+
+    // A fast seek whose keyframe is not ahead of where we already are (which is always the case for a
+    // forward seek without cues) would just rewind - stay put and let decoding catch up to the target.
+    if (use_fast_seeking == EASYAV1_TRUE && position < timestamp && corrected_timestamp <= position) {
+        easyav1_log(EASYAV1_LOG_LEVEL_INFO, "Fast seek target is ahead of the current position - keeping the current position.");
+        return EASYAV1_STATUS_OK;
+    }
+
+    // Without cue points there is nothing to seek to - a target ahead of the current position can only
+    // be reached by decoding forward from where the decoder already is.
+    easyav1_bool forward_scan = EASYAV1_FALSE;
+
+    if (!nestegg_has_cues(easyav1->webm.context) && position < timestamp) {
+        forward_scan = EASYAV1_TRUE;
+    }
+
+    if (forward_scan == EASYAV1_FALSE && !nestegg_has_cues(easyav1->webm.context)) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Cannot seek backward in a stream without cue points - only forward seeking is supported.");
+        return EASYAV1_STATUS_ERROR;
+    }
 
     // Seek through the video track when possible, as audio tracks often have no cue points. If seeking it
     // fails, fall back to the other track, as all tracks share the same clusters.
@@ -3429,18 +3453,29 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
     pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = forward_scan == EASYAV1_TRUE ? 1 : 0; pass < 2; pass++) {
 
         pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
 
-        easyav1->position = corrected_timestamp;
+        if (forward_scan == EASYAV1_FALSE) {
+            easyav1->position = corrected_timestamp;
+        }
 
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         easyav1_timestamp seek_timestamp = ms_to_internal_timestamp(easyav1, corrected_timestamp);
 
-        if (nestegg_track_seek(easyav1->webm.context, track, seek_timestamp) &&
-            !(has_fallback == EASYAV1_TRUE && nestegg_track_seek(easyav1->webm.context, fallback_track, seek_timestamp) == 0)) {
+        int seek_result = 0;
+
+        if (forward_scan == EASYAV1_FALSE) {
+            seek_result = nestegg_track_seek(easyav1->webm.context, track, seek_timestamp);
+
+            if (seek_result != 0 && has_fallback == EASYAV1_TRUE) {
+                seek_result = nestegg_track_seek(easyav1->webm.context, fallback_track, seek_timestamp);
+            }
+        }
+
+        if (seek_result != 0) {
             easyav1_log(EASYAV1_LOG_LEVEL_ERROR, "Failed to seek to requested timestamp %llu.", corrected_timestamp);
             set_status(easyav1, EASYAV1_STATUS_IO_ERROR);
 
@@ -3455,8 +3490,12 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
             return EASYAV1_STATUS_ERROR;
         }
 
-        release_packets_from_queue(easyav1, &easyav1->packets.video_queue);
-        release_packets_from_queue(easyav1, &easyav1->packets.audio_queue);
+        // When scanning forward, the queued packets are the in-order continuation of what the
+        // decoders have already consumed - draining them would leave the decoders with a gap.
+        if (forward_scan == EASYAV1_FALSE) {
+            release_packets_from_queue(easyav1, &easyav1->packets.video_queue);
+            release_packets_from_queue(easyav1, &easyav1->packets.audio_queue);
+        }
 
         easyav1->packets.synced = EASYAV1_FALSE;
         easyav1->packets.all_fetched = EASYAV1_FALSE;
@@ -3464,23 +3503,26 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
         pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
 
         easyav1->status = EASYAV1_STATUS_OK;
-
-        pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
-
-        pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.info);
         easyav1->seek.timestamp = timestamp;
         pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.info);
 
         if (easyav1->video.active == EASYAV1_TRUE) {
+            if (forward_scan == EASYAV1_FALSE) {
+                pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
 
-            pthread_mutex_lock(&easyav1->video.decoder_thread.mutexes.io);
+                dequeue_all_video_frames(easyav1);
 
-            dequeue_all_video_frames(easyav1);
+                pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
 
-            pthread_mutex_unlock(&easyav1->video.decoder_thread.mutexes.io);
+                dav1d_flush(easyav1->video.context);
+            }
 
-            dav1d_flush(easyav1->video.context);
-            set_seek_mode(easyav1, SEEKING_FOR_SQHDR);
+            // When scanning forward, the decoder state is still valid - start decoding immediately.
+            set_seek_mode(easyav1, forward_scan == EASYAV1_TRUE ? SEEKING_FOR_TIMESTAMP : SEEKING_FOR_SQHDR);
+
+            if (forward_scan == EASYAV1_TRUE && paused_decoder == EASYAV1_TRUE) {
+                resume_video_decoder_thread(easyav1);
+            }
         }
 
         if (audio_is_active) {
