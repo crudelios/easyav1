@@ -333,7 +333,7 @@ Here's the struct, field by field, with the "why does this exist" explanation (w
 | `callbacks.userdata` | `NULL` | Opaque pointer handed to both callbacks. |
 | `video_track` | `0` | WebM can carry multiple video tracks (think language-dubbed video). This selects which one, counted among *video* tracks only. `0` is the first. |
 | `audio_track` | `0` | Same for audio tracks — handy for picking a dubbed audio track. |
-| `use_fast_seeking` | `EASYAV1_FALSE` | `FALSE` (default): seeks land *exactly* on the requested timestamp, by decoding from the previous keyframe — accurate but slower. `TRUE`: seeks snap to the nearest keyframe *before* the target — fast, but you may land a few frames early. Great for scrubbing UIs, less ideal for frame-accurate editing. |
+| `use_fast_seeking` | `EASYAV1_FALSE` | `FALSE` (default): seeks land *exactly* on the requested timestamp, by decoding from the previous keyframe — accurate but slower. `TRUE`: seeks snap to the nearest keyframe *at or before* the target — fast, but you may land a few frames early. Great for scrubbing UIs, less ideal for frame-accurate editing. Either way, a target that is itself a keyframe (a cue point, say) is reached without decoding the frames before it. |
 | `audio_offset_time` | `0` | A/V sync trim in **milliseconds**. Positive shifts audio *later* relative to video, negative *earlier*. Useful to compensate for audio-buffering latency (e.g. SDL's output delay) or simply to nudge a slightly out-of-sync clip. Note the WebM's own `DefaultDuration`/audio-delay metadata is applied on top of this value. |
 | `log_level` | `EASYAV1_LOG_LEVEL_WARNING` | `ERROR` (quiet, production), `WARNING` (default), `INFO` (chatty — invaluable while debugging: it logs seeks, queue decisions, etc.). |
 
@@ -1098,13 +1098,21 @@ easyav1_seek_backward(easyav1, 5000);       // -5 s from the current position
 - **Accurate vs fast.** By default, easyAV1 seeks to the *exact* timestamp: it jumps back to
   the previous keyframe and decodes forward until it reaches your target — accurate, at the cost
   of decoding a few frames. With `use_fast_seeking = EASYAV1_TRUE` it lands on the nearest
-  keyframe *before* the target — much faster, but you may appear a fraction of a second early.
-  For a player UI with a scrub bar, fast is usually the right feel; for "jump to chapter
+  keyframe *at or before* the target — much faster, but you may appear a fraction of a second
+  early. For a player UI with a scrub bar, fast is usually the right feel; for "jump to chapter
   mark" accuracy, keep the default.
+- **Seeking to a keyframe is cheap in both modes.** A keyframe is independently decodable, so
+  when the requested timestamp *is* one, easyAV1 decodes that frame alone instead of replaying
+  the whole GOP that precedes it. Cue points of a normally encoded file are keyframes, so
+  seeking to a cue point costs roughly one frame decode even with `use_fast_seeking =
+  EASYAV1_FALSE` — cue points are the natural targets for thumbnail and preview UIs. A target
+  that is not a keyframe (the common case for a scrub bar) still decodes its GOP.
 - **Fast seeking can be a no-op.** With `use_fast_seeking = EASYAV1_TRUE`, if the keyframe
   before the target is at or *behind* the current position, easyAV1 does nothing at all —
   it stays put and decoding simply catches up to the target (re-decoding from the keyframe
-  would only be slower). Backward fast seeks are unaffected.
+  would only be slower). Backward fast seeks are unaffected. Note that "the keyframe before
+  the target" means strictly before it: a forward fast seek to a cue point just ahead of the
+  current position is a no-op under this rule, even though the target itself is a keyframe.
 - **Files without cues: forward seeks only.** WebM's cues index is what makes seeking O(1)-ish.
   In a file encoded without cues, easyAV1 can only seek *forward*: a target ahead of the
   current position is reached by decoding forward from where the decoders are (with
@@ -1377,7 +1385,7 @@ modify what you need. The fields:
 | `struct { easyav1_video_callback video; easyav1_audio_callback audio; void *userdata; } callbacks` | The callbacks to use. `video`/`audio` may be `NULL` (no callback of that kind); `userdata` is passed to both. Callback format: `void callback(const easyav1_video_frame *frame, void *userdata)` (or the audio variant). |
 | `unsigned int video_track` | The video track to use. 0-indexed, counted over the file's *video* tracks only (e.g. with video, audio, video the video tracks are 0 and 1). |
 | `unsigned int audio_track` | The audio track to use. 0-indexed, counted over the file's *audio* tracks only (e.g. with video, audio, video the audio track is 0). |
-| `easyav1_bool use_fast_seeking` | If enabled, easyAV1 seeks to the nearest keyframe *before* the requested timestamp; otherwise it seeks to the requested timestamp itself, which is slower because every frame between the keyframe and the timestamp must be decoded. |
+| `easyav1_bool use_fast_seeking` | If enabled, easyAV1 seeks to the nearest keyframe *at or before* the requested timestamp; otherwise it seeks to the requested timestamp itself, which is slower because every frame between the keyframe and the timestamp must be decoded. A timestamp that is itself a keyframe is reached without decoding the frames before it, in either mode. |
 | `int64_t audio_offset_time` | The audio offset relative to video, in milliseconds. Negative = audio plays earlier; positive = audio plays later (useful for correcting A/V sync drift, e.g. from audio buffering). When using SDL2 for audio, set the adjustment to `(SDL_AudioSpec.samples / SDL_AudioSpec.freq)`. Note the value is additionally offset by the WebM's internal audio delay. |
 | `easyav1_log_level_t log_level` | One of the `easyav1_log_level_t` values above. |
 
@@ -2059,7 +2067,9 @@ busy polling loop (if you're polling instead of using callbacks).
 **Seeking is slow.**
 Expected behavior with the default exact seeking on long clips without nearby keyframes — try
 `use_fast_seeking = EASYAV1_TRUE`, or encode with more frequent keyframes
-(`-g` / keyint options in your AV1 encoder).
+(`-g` / keyint options in your AV1 encoder). If you can pick your targets, seek to cue points:
+`easyav1_get_total_cues` / `easyav1_get_timestamp_for_cue` list them, and a seek to a cue point
+always costs about one frame decode (see [9](#9-seeking)).
 
 **Crash on the second frame / garbage pixels.**
 Almost always "held the frame pointer too long" (see [3.3](#33-frames-are-fleeting)). Consume

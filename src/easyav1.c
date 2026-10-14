@@ -3669,6 +3669,14 @@ static easyav1_status do_seek_to_timestamp(easyav1_t *easyav1, easyav1_timestamp
 
             if (past_target || get_status(easyav1) == EASYAV1_STATUS_FINISHED) {
 
+                // The packet that took us past the target is never decoded by the first pass, so when that
+                // packet is a video keyframe exactly at the target, record it as the keyframe here. The
+                // target is then independently decodable and the second pass doesn't replay its GOP.
+                if (pass == 0 && packet && packet->type == PACKET_TYPE_VIDEO &&
+                    packet->timestamp == timestamp && packet->is_keyframe == EASYAV1_TRUE) {
+                    last_keyframe_timestamp = timestamp;
+                }
+
                 // If we couldn't find a keyframe on the first pass, we need to seek again,
                 // starting on the previous cue point
                 if (pass == 0 && last_keyframe_timestamp < corrected_timestamp) {
