@@ -767,6 +767,10 @@ easyav1_bool easyav1_has_video_frame(easyav1_t *easyav1);
  *
  * Calling this function will mark the frame as displayed, so you will only receive a decoded frame once.
  *
+ * Frames whose picture properties can not be interpreted (a reserved colorimetry value, or an
+ * unknown pixel layout or bit depth) are not returned at all. See the `easyav1_video_frame`
+ * properties for the details.
+ *
  * @param easyav1 The easyav1 instance.
  *
  * @return A pointer to the video frame, or `NULL` if no frame is available.

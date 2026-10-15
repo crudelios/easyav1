@@ -527,6 +527,15 @@ For a typical game cinematic you'll mostly care about `width`, `height`, `pixel_
 correctly (the primaries/transfer/matrix triple is the standard BT.709/BT.2020 colorimetry
 description).
 
+Every property is read from the picture's *own* sequence header, so a frame is never described
+with a previous frame's properties. A bitstream that says "I don't know" about its colorimetry
+gets the corresponding `EASYAV1_*_UNKNOWN` value and the frame is delivered normally. A
+bitstream with a value outside the known sets (a reserved one) is reported as
+`EASYAV1_*_UNKNOWN`/`EASYAV1_*_UNSPECIFIED`, logs one warning per sequence header, and its
+frames are *not* delivered — `easyav1_get_video_frame` returns `NULL` for them. The same
+applies to a picture whose pixel format itself can't be interpreted (unknown `pixel_layout` or
+`bits_per_color`): there is no safe way to hand over the planes, so those frames are skipped.
+
 ### 6.2 The planes
 
 ```c

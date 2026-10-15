@@ -148,7 +148,7 @@ struct easyav1_t {
 
         Dav1dContext *context;      // The video decoder context handle
 
-        Dav1dSequenceHeader *sqhdr; // The current sequence header for the video decoder
+        Dav1dSequenceHeader *sqhdr; // The last sequence header seen, to log an unsupported one only once
 
         Dav1dPicture picture;       // The current picture being displayed
 
@@ -1122,6 +1122,9 @@ static void dequeue_all_video_frames(easyav1_t *easyav1);
 
 /**
  * @brief Updates the frame picture type.
+ *
+ * The frame properties are always taken from the given sequence header, so a picture is never
+ * described with the properties of a previous one.
  *
  * @param easyav1 The easyav1 instance.
  * @param frame The video frame to update.
@@ -3862,11 +3865,17 @@ easyav1_bool easyav1_has_video_frame(easyav1_t *easyav1)
 
 static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_frame *frame, Dav1dSequenceHeader *sqhdr)
 {
-    if (sqhdr == NULL || easyav1->video.sqhdr == sqhdr) {
-        return easyav1->video.sqhdr == NULL ? EASYAV1_FALSE : EASYAV1_TRUE;
+    if (sqhdr == NULL) {
+        easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "The video picture has no sequence header.");
+        return EASYAV1_FALSE;
     }
 
+    // Unsupported sequence headers are logged once, not once per picture
+    const easyav1_bool new_sqhdr = easyav1->video.sqhdr != sqhdr;
+
     easyav1->video.sqhdr = sqhdr;
+
+    easyav1_bool is_supported = EASYAV1_TRUE;
 
     switch (sqhdr->layout) {
         case DAV1D_PIXEL_LAYOUT_I400:
@@ -3883,8 +3892,13 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.pixel_layout = EASYAV1_PIXEL_LAYOUT_UNKNOWN;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported pixel layout.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported pixel layout.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->hbd) {
@@ -3899,8 +3913,13 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.bits_per_color = EASYAV1_BITS_PER_COLOR_UNKNOWN;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported bit depth.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported bit depth.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->color_range) {
@@ -3912,8 +3931,13 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.color_space = EASYAV1_COLOR_SPACE_UNKNOWN;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color space.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color space.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->pri) {
@@ -3955,8 +3979,13 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.color_primaries = EASYAV1_COLOR_PRIMARIES_UNSPECIFIED;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color primaries.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported color primaries.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->trc) {
@@ -4013,8 +4042,13 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.transfer_characteristics = EASYAV1_TRANSFER_CHARACTERISTICS_UNSPECIFIED;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported transfer characteristics.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported transfer characteristics.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->mtrx) {
@@ -4062,24 +4096,37 @@ static easyav1_bool update_frame_picture_type(easyav1_t *easyav1, easyav1_video_
             break;
         default:
             frame->properties.matrix_coefficients = EASYAV1_MATRIX_COEFFICIENTS_UNSPECIFIED;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported matrix coefficients.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported matrix coefficients.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
     switch (sqhdr->chr) {
+        case DAV1D_CHR_UNKNOWN:
+            frame->properties.chroma_sample_position = EASYAV1_CHROMA_SAMPLE_POSITION_UNKNOWN;
+            break;
         case DAV1D_CHR_VERTICAL:
             frame->properties.chroma_sample_position = EASYAV1_CHROMA_SAMPLE_POSITION_VERTICAL;
-                break;
+            break;
         case DAV1D_CHR_COLOCATED:
             frame->properties.chroma_sample_position = EASYAV1_CHROMA_SAMPLE_POSITION_COLOCATED;
-                break;
+            break;
         default:
             frame->properties.chroma_sample_position = EASYAV1_CHROMA_SAMPLE_POSITION_UNKNOWN;
-            easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported chroma sample position.");
-            return EASYAV1_FALSE;
+
+            if (new_sqhdr) {
+                easyav1_log(EASYAV1_LOG_LEVEL_WARNING, "Unsupported chroma sample position.");
+            }
+
+            is_supported = EASYAV1_FALSE;
+            break;
     }
 
-    return EASYAV1_TRUE;
+    return is_supported;
 }
 
 const easyav1_video_frame *easyav1_get_video_frame(easyav1_t *easyav1)
