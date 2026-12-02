@@ -297,6 +297,8 @@ endif()
 
 add_to_configure_file("config.h" "HAVE_ASM" TYPE_BOOLEAN)
 
+option(asm_debug "Include functions for assembly debugging" OFF)
+add_to_configure_file("config.h" "CONFIG_ASM_DEBUG" "${asm_debug}" TYPE_BOOLEAN)
 
 # trim-dsp
 set(trim_dsp "if-release" CACHE STRING "Eliminate redundant DSP functions where possible'")
@@ -1030,10 +1032,15 @@ if(HAVE_ASM)
     if(ARCH_ARM OR ARCH_AARCH64)
         list(APPEND LIBDAV1D_SOURCES_ARM ${DAV1D_DIR}/src/arm/cpu.c)
 
+        if(asm_debug)
+            list(APPEND LIBDAV1D_SOURCES_ARM ${DAV1D_DIR}/src/arm/asm_debug.c)
+        endif()
+
         if(ARCH_AARCH64)
             list(APPEND LIBDAV1D_SOURCES_ARM_ASM
                 # itx.S is used for both 8 and 16 bpc.
                 ${DAV1D_DIR}/src/arm/64/itx.S
+                ${DAV1D_DIR}/src/arm/64/lf_mask.S
                 ${DAV1D_DIR}/src/arm/64/looprestoration_common.S
                 ${DAV1D_DIR}/src/arm/64/msac.S
                 ${DAV1D_DIR}/src/arm/64/refmvs.S
@@ -1105,6 +1112,7 @@ if(HAVE_ASM)
         # NASM source files
         list(APPEND LIBDAV1D_SOURCES_X86_ASM
             ${DAV1D_DIR}/src/x86/cpuid.asm
+            ${DAV1D_DIR}/src/x86/lf_mask.asm
             ${DAV1D_DIR}/src/x86/msac.asm
             ${DAV1D_DIR}/src/x86/pal.asm
             ${DAV1D_DIR}/src/x86/refmvs.asm
